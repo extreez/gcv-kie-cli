@@ -1,0 +1,7 @@
+{
+  "_warning": "An empty seed is intentional. The catalog is filled by `gcv-kie sync`, which pulls models and prices from kie.ai machine-readably. A hardcoded slug list would go stale and provoke generation against a non-existent model, and hardcoded prices would produce a fictional estimate.",
+  "contract": "1",
+  "provider": "kie",
+  "fetchedAt": null,
+  "models": []
+}

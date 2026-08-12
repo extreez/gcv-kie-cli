@@ -1,0 +1,27 @@
+# dependencies (пакет zero-dep, но npm link/pack их создаёт)
+node_modules/
+package-lock.json
+
+# секреты — никогда в репозиторий
+.env
+.env.local
+.env.*.local
+
+# артефакты сборки расширения Claude Desktop
+mcpb/dist/
+*.mcpb
+
+# артефакты npm pack
+*.tgz
+
+# результаты генераций и локальное состояние
+out/
+output/
+.gcv/
+
+# служебное
+.DS_Store
+Thumbs.db
+*.log
+.idea/
+.vscode/

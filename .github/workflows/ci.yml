@@ -1,0 +1,107 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: ['20', '22']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # Пакет zero-dep: устанавливать нечего, проверяем что так и осталось.
+      - name: no dependencies
+        shell: bash
+        run: |
+          node -e "
+            const p = require('./package.json');
+            const n = Object.keys(p.dependencies || {}).length;
+            if (n) { console.error('dependencies must stay empty, found ' + n); process.exit(1); }
+            console.log('zero-dep ok');
+          "
+
+      - name: syntax check every module
+        shell: bash
+        run: |
+          for f in bin/*.mjs src/*.mjs; do
+            node --check "$f" || exit 1
+          done
+          echo "all modules parse"
+
+      # Изолированный GCV_HOME: тесты не трогают реальный конфиг и журнал трат.
+      - name: help and version
+        shell: bash
+        env:
+          GCV_HOME: ${{ runner.temp }}/gcv-home
+        run: |
+          node bin/gcv-kie.mjs version
+          node bin/gcv-kie.mjs help --no-color | head -5
+          for c in init auth config doctor models prices schema pick sync catalog \
+                   estimate generate status wait download upload cancel balance jobs spend; do
+            node bin/gcv-kie.mjs help "$c" --no-color > /dev/null || { echo "help $c failed"; exit 1; }
+          done
+          echo "help ok for every command"
+
+      - name: doctor without a key exits 0
+        shell: bash
+        env:
+          GCV_HOME: ${{ runner.temp }}/gcv-home
+        run: node bin/gcv-kie.mjs doctor --json --no-color > /dev/null
+
+      - name: unknown command exits 2
+        shell: bash
+        env:
+          GCV_HOME: ${{ runner.temp }}/gcv-home
+        run: |
+          set +e
+          node bin/gcv-kie.mjs no-such-command --json > /dev/null 2>&1
+          code=$?
+          set -e
+          [ "$code" = "2" ] || { echo "expected exit 2, got $code"; exit 1; }
+
+      - name: balance without a key exits 3
+        shell: bash
+        env:
+          GCV_HOME: ${{ runner.temp }}/gcv-home
+        run: |
+          set +e
+          node bin/gcv-kie.mjs balance --json > /dev/null 2>&1
+          code=$?
+          set -e
+          [ "$code" = "3" ] || { echo "expected exit 3, got $code"; exit 1; }
+
+      # Интерфейс CLI обязан оставаться английским: русские тексты в коде —
+      # регрессия, а не стилистика.
+      - name: cli output is english only
+        shell: bash
+        run: |
+          if grep -rlP '[\x{0400}-\x{04FF}]' bin src 2>/dev/null | grep .; then
+            echo "Cyrillic found in CLI sources (see files above)"
+            exit 1
+          fi
+          echo "no Cyrillic in CLI sources"
+
+      # Пакет должен ставиться и работать ровно тем составом файлов, который
+      # уедет в реестр, — поле files легко сломать, не заметив.
+      - name: packed tarball contains a working CLI
+        shell: bash
+        run: |
+          npm pack --silent
+          mkdir -p "$RUNNER_TEMP/packtest" && cd "$RUNNER_TEMP/packtest"
+          npm init -y > /dev/null
+          npm install --silent "$GITHUB_WORKSPACE"/gcv-kie-*.tgz
+          GCV_HOME="$RUNNER_TEMP/gcv-home-pack" node node_modules/gcv-kie/bin/gcv-kie.mjs version
+          GCV_HOME="$RUNNER_TEMP/gcv-home-pack" node node_modules/gcv-kie/bin/gcv-kie.mjs doctor --json > /dev/null
+          echo "packed tarball works"

@@ -1,0 +1,55 @@
+{
+  "name": "gcv-kie",
+  "version": "0.1.0",
+  "description": "CLI for kie.ai: image, video and music generation with cost estimates, budget limits and a spend ledger.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Leonid Kamenik",
+  "homepage": "https://github.com/extreez/gcv-kie-cli#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/extreez/gcv-kie-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/extreez/gcv-kie-cli/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "gcv-kie": "bin/gcv-kie.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./api": "./src/api.mjs",
+    "./catalog": "./src/catalog.mjs",
+    "./registry": "./src/registry.mjs",
+    "./generate": "./src/generate.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "docs",
+    "README.md",
+    "INSTALL.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "smoke": "node bin/gcv-kie.mjs doctor --json"
+  },
+  "dependencies": {},
+  "keywords": [
+    "kie",
+    "kie.ai",
+    "gcv",
+    "ai",
+    "image-generation",
+    "video-generation",
+    "music-generation",
+    "cli",
+    "cost-control"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -1,0 +1,466 @@
+/**
+ * Generation: preflight → estimate → submit → poll → download.
+ *
+ * The order is deliberate. The point of no return is createTask: that is where
+ * money is spent. Everything checkable in advance (model limits, balance,
+ * reference format) is checked BEFORE it.
+ */
+
+import { join, extname } from 'node:path';
+import { existsSync } from 'node:fs';
+import * as api from './api.mjs';
+import * as catalog from './catalog.mjs';
+import * as ledger from './ledger.mjs';
+import { resolvePrice } from './registry.mjs';
+import { creditsToUsd } from './config.mjs';
+import { GcvError, validation, budget } from './errors.mjs';
+import { event, debug } from './output.mjs';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Fills in required schema fields for which the model already documents a
+ * default (e.g. aspect_ratio: "1:1" marked required) but which neither the user
+ * nor the prompt supplied. This is not a guess — the value is documented in that
+ * model's own OpenAPI schema; we merely use it instead of inventing one. A
+ * required field without a default stays absent: preflight catches it before the
+ * request, rather than kie.ai afterwards — createTask would return a 500 "This
+ * field is required", exactly as it should for an invalid request.
+ */
+function applyRequiredDefaults(model, input) {
+  const required = model.required || [];
+  const schema = model.inputSchema || {};
+  const out = { ...input };
+  for (const field of required) {
+    if (out[field] !== undefined) continue;
+    const def = schema[field]?.default;
+    if (def !== undefined) out[field] = def;
+  }
+  return out;
+}
+
+/**
+ * Checks that cost nothing. CLI-CONTRACT §5 → exit 11 on failure.
+ * Returns the input with required-field defaults applied — that object, not the
+ * original one, is what must flow on into estimate()/createTask().
+ * @returns {{ok: boolean, warnings: string[], model: object, input: object}}
+ */
+export function preflight({ model: modelId, input, refs = [], count = 1 }) {
+  const warnings = [];
+  const { model, staleness } = catalog.show(modelId);
+  input = applyRequiredDefaults(model, input);
+
+  if (!model.verified) {
+    warnings.push(
+      `Model "${model.id}" is unverified in the catalog — its slug and price may be wrong. ` +
+        `Refresh with: gcv-kie catalog refresh`,
+    );
+  }
+  if (staleness.isStale) {
+    warnings.push(
+      `Catalog is stale (last refreshed: ${staleness.fetchedAt ?? 'never'}). Prices may not match reality.`,
+    );
+  }
+
+  const lim = model.limits || {};
+  if (lim.maxRefs != null && refs.length > lim.maxRefs) {
+    throw validation(
+      `Model ${model.id} accepts at most ${lim.maxRefs} references, ${refs.length} given`,
+      { maxRefs: lim.maxRefs, given: refs.length },
+    );
+  }
+  const prompt = input?.prompt;
+  if (lim.maxPromptChars != null && typeof prompt === 'string' && prompt.length > lim.maxPromptChars) {
+    throw validation(
+      `Prompt exceeds the model limit: ${prompt.length} > ${lim.maxPromptChars} characters`,
+      { maxPromptChars: lim.maxPromptChars, given: prompt.length },
+    );
+  }
+  const ar = input?.aspect_ratio ?? input?.aspectRatio;
+  if (ar && Array.isArray(lim.aspectRatios) && lim.aspectRatios.length && !lim.aspectRatios.includes(ar)) {
+    throw validation(`Model ${model.id} does not support aspect ratio ${ar}. Available: ${lim.aspectRatios.join(', ')}`, {
+      allowed: lim.aspectRatios,
+      given: ar,
+    });
+  }
+  const dur = input?.duration ?? input?.duration_sec;
+  if (dur != null && lim.maxDurationSec != null && Number(dur) > lim.maxDurationSec) {
+    throw validation(`Duration ${dur}s exceeds the model limit of ${lim.maxDurationSec}s`, {
+      maxDurationSec: lim.maxDurationSec,
+      given: dur,
+    });
+  }
+  if (!prompt && !input?.image_urls?.length && !refs.length) {
+    throw validation('Need --prompt, or at least one --ref/--input with model parameters');
+  }
+  if (count < 1 || count > 50) {
+    throw validation(`--count is out of sane bounds: ${count} (allowed 1..50)`);
+  }
+
+  for (const r of refs) {
+    if (!/^https?:\/\//.test(r) && !existsSync(r)) {
+      throw validation(`Reference not found and is not a URL: ${r}`);
+    }
+  }
+
+  const missingRequired = (model.required || []).filter((f) => input[f] === undefined);
+  if (missingRequired.length) {
+    throw validation(
+      `Model ${model.id} requires field(s) with no default: ${missingRequired.join(', ')}. ` +
+        `Pass them via --input '{"${missingRequired[0]}": ...}'. See gcv-kie schema ${model.id}.`,
+      { missingRequired },
+    );
+  }
+
+  return { ok: true, warnings, model, input };
+}
+
+/**
+ * Cost estimate. Spends no money.
+ *
+ * For many kie models the price depends on request parameters (resolution,
+ * whether there is video/audio on the input) — the catalog stores a range. But
+ * those parameters are known BEFORE generation, in --input, so the range can
+ * often be narrowed to an exact number: see resolvePrice() in registry.mjs. Only
+ * what is genuinely confirmed by the schema or a documented billing rule gets
+ * resolved — a missing axis is never guessed, and the range stands instead.
+ *
+ * The estimate returns both bounds: `estCredits` is the lower one,
+ * `estCreditsMax` the upper. Safety limits use the UPPER bound: understating an
+ * estimate is more dangerous than overstating it. An unknown price stays unknown.
+ */
+export function estimate({ model: modelId, count = 1, input = {}, refs = [] }) {
+  const { model, staleness } = catalog.show(modelId);
+  const price = model.price ?? {};
+
+  let perUnit = price.credits ?? null;
+  let perUnitMax = price.creditsMax ?? perUnit;
+  let resolved = null;
+
+  if (price.basis === 'range' && model.priceVariants?.length) {
+    resolved = resolvePrice(model, input, refs);
+    if (resolved) {
+      perUnit = resolved.credits;
+      perUnitMax = resolved.exact ? resolved.credits : resolved.creditsMax;
+    }
+  }
+
+  // Per-second pricing — multiply by duration when one is given.
+  let units = count;
+  const dur = Number(input.duration ?? input.duration_sec ?? 0);
+  if (price.unit === 'per_second' && dur > 0) units = count * dur;
+  // Per-batch pricing ("per 4 images") — round up to whole batches.
+  const batch = price.batch && price.batch > 1 ? price.batch : 1;
+  if (batch > 1) units = Math.ceil(units / batch);
+
+  // Separate surcharge for input images, where the service charges one.
+  const refCount = refs.length + (input.image_urls?.length ?? 0);
+  const surcharge = price.inputSurcharge?.credits ? price.inputSurcharge.credits * refCount : 0;
+
+  const estCredits = perUnit == null ? null : perUnit * units + surcharge;
+  const estCreditsMax = perUnitMax == null ? null : perUnitMax * units + surcharge;
+  const isRange = estCredits !== estCreditsMax;
+  const isExact = price.basis === 'range' && resolved?.exact === true;
+
+  let note = null;
+  if (isExact) {
+    note = `Exact price for these request parameters (${resolved.narrowedBy.join(', ')}).`;
+  } else if (isRange && resolved?.missingFields?.length) {
+    // The most useful case: the deciding field exists in the schema, it just was
+    // not passed. Say plainly what to add.
+    const mf = resolved.missingFields[0];
+    const already = resolved.narrowedBy.length ? ` (already narrowed by ${resolved.narrowedBy.join(', ')})` : '';
+    note =
+      `Price depends on the "${mf.field}" parameter (available: ${mf.values.join(', ')}), which is unset${already}. ` +
+      `Pass --input '{"${mf.field}":"${mf.values[0]}"}' for an exact estimate. ` +
+      `Range: ${estCredits}–${estCreditsMax} credits. Safety limits use the upper bound.`;
+  } else if (isRange && resolved?.narrowedBy?.length) {
+    // Partially narrowed (e.g. by video on the input), but the remaining axis is
+    // not exposed as a schema parameter — there is nothing left to narrow by.
+    note =
+      `Price narrowed by ${resolved.narrowedBy.join(', ')} down to ${resolved.remaining} variant(s) ` +
+      `out of ${resolved.total}. The remaining difference is not exposed as an input parameter — ` +
+      `it cannot be narrowed further. Range: ${estCredits}–${estCreditsMax} credits. ` +
+      `Safety limits use the upper bound.`;
+  } else if (isRange) {
+    note =
+      `Price depends on request parameters (${price.variants} variants in the price list), but none ` +
+      `matched a schema field or a known billing rule — the parameter may not be exposed as an API ` +
+      `input at all. Range: ${estCredits}–${estCreditsMax} credits. ` +
+      `Safety limits use the upper bound.`;
+  }
+
+  return {
+    model: model.id,
+    count,
+    units,
+    batch,
+    priceUnit: price.unit ?? null,
+    creditsPerUnit: perUnit,
+    creditsPerUnitMax: perUnitMax,
+    inputSurchargeCredits: surcharge || null,
+    estCredits,
+    estCreditsMax,
+    estUsd: creditsToUsd(estCredits),
+    estUsdMax: creditsToUsd(estCreditsMax),
+    isRange,
+    priceBasis: isExact ? 'exact' : (price.basis ?? null),
+    priceVariants: price.variants ?? null,
+    resolvedBy: resolved?.narrowedBy?.length ? resolved.narrowedBy : null,
+    missingFields: resolved?.missingFields?.length ? resolved.missingFields : null,
+    known: perUnit != null,
+    staleness,
+    ...(note ? { note } : {}),
+    ...(perUnit == null
+      ? {
+          hint:
+            `The price of model ${model.id} is unknown — the catalog does not have it. ` +
+            `No estimate can be built. Refresh the catalog: gcv-kie sync`,
+        }
+      : {}),
+  };
+}
+
+/**
+ * Local safety limits, applied before createTask.
+ * They use the UPPER bound of the estimate: if the price depends on resolution,
+ * the most expensive variant may apply, and finding that out after the charge is
+ * too late.
+ */
+function guardBudget({ est, maxCostCredits, balance, count }) {
+  const worst = est.estCreditsMax ?? est.estCredits;
+
+  if (maxCostCredits != null) {
+    if (worst == null) {
+      throw budget(
+        `--max-cost ${maxCostCredits} was given, but the model price is unknown — the limit cannot be checked. ` +
+          `Refresh the catalog (gcv-kie catalog refresh) or drop --max-cost.`,
+      );
+    }
+    if (worst > maxCostCredits) {
+      throw budget(
+        est.isRange
+          ? `Estimate up to ${worst} credits (range ${est.estCredits}–${worst}) exceeds --max-cost ${maxCostCredits}`
+          : `Estimate of ${worst} credits exceeds --max-cost ${maxCostCredits}`,
+        { estCredits: est.estCredits, estCreditsMax: worst, maxCostCredits },
+      );
+    }
+  }
+
+  if (balance != null && worst != null && worst > balance) {
+    throw new GcvError(
+      'INSUFFICIENT_FUNDS',
+      `Not enough credits: up to ${worst} needed, ${balance} on the account` + (count > 1 ? ` (${count} generations)` : ''),
+      { details: { need: worst, have: balance, estCreditsMin: est.estCredits } },
+    );
+  }
+}
+
+/** Replaces local files in references with public URLs. */
+async function resolveRefs(apiKey, refs, timeoutMs) {
+  const urls = [];
+  for (const r of refs) {
+    if (/^https?:\/\//.test(r)) {
+      urls.push(r);
+      continue;
+    }
+    event('uploading', { file: r });
+    const up = await api.uploadFile(apiKey, r, { timeoutMs });
+    debug(`ref ${r} → ${up.url}`);
+    urls.push(up.url);
+  }
+  return urls;
+}
+
+/**
+ * The full generation cycle.
+ * @returns {Promise<{tasks: object[], totals: object, warnings: string[]}>}
+ */
+export async function generate(apiKey, opts) {
+  const {
+    model: modelId,
+    prompt,
+    input: rawInput = {},
+    refs = [],
+    count = 1,
+    out = null,
+    wait = false,
+    pollSec = 10,
+    timeoutMs = 60_000,
+    waitTimeoutSec = 900,
+    maxCostCredits = null,
+    idempotencyKey: userKey = null,
+    force = false,
+    dryRun = false,
+    runId = null,
+    balance = null,
+    callBackUrl = null,
+  } = opts;
+
+  let input = { ...rawInput };
+  if (prompt) input.prompt = prompt;
+
+  // pre.input carries the required-field defaults from the schema (see
+  // applyRequiredDefaults). Everything downstream uses it, not the raw input.
+  const pre = preflight({ model: modelId, input, refs, count });
+  input = pre.input;
+  const est = estimate({ model: modelId, count, input, refs });
+
+  guardBudget({ est, maxCostCredits, balance, count });
+
+  if (dryRun) {
+    return {
+      dryRun: true,
+      tasks: [],
+      estimate: est,
+      warnings: pre.warnings,
+      totals: { estCredits: est.estCredits, creditsConsumed: 0, actualUsd: 0 },
+    };
+  }
+
+  // References go after preflight but before createTask: uploading is free.
+  if (refs.length) {
+    const urls = await resolveRefs(apiKey, refs, timeoutMs);
+    input.image_urls = [...(input.image_urls || []), ...urls];
+  }
+
+  const key = userKey || ledger.idempotencyKey({ model: modelId, input, count });
+  if (!force) {
+    const hit = ledger.lookupIdempotent(key);
+    if (hit) {
+      event('idempotent-hit', { key, taskIds: hit.taskIds });
+      const tasks = [];
+      for (const taskId of hit.taskIds) tasks.push(await api.getTask(apiKey, taskId, timeoutMs));
+      const finished = wait
+        ? await Promise.all(tasks.map((t) => pollUntilDone(apiKey, t.taskId, { pollSec, waitTimeoutSec, timeoutMs })))
+        : tasks;
+      return finalize({ tasks: finished, model: pre.model, est, out, apiKey, runId, warnings: pre.warnings, reused: true });
+    }
+  }
+
+  const taskIds = [];
+  for (let i = 0; i < count; i++) {
+    const taskId = await api.createTask(apiKey, { model: modelId, input, callBackUrl }, timeoutMs);
+    taskIds.push(taskId);
+    event('submitted', { taskId, model: modelId, index: i + 1, of: count, estCredits: est.creditsPerUnit });
+    // Ledger entry right after submit: the money is already gone even if we crash next.
+    ledger.record({ model: modelId, taskId, runId, state: 'submitted', estCredits: est.creditsPerUnit, prompt: input.prompt });
+  }
+  ledger.rememberIdempotent(key, taskIds);
+
+  let tasks;
+  if (wait) {
+    tasks = await Promise.all(
+      taskIds.map((id) => pollUntilDone(apiKey, id, { pollSec, waitTimeoutSec, timeoutMs })),
+    );
+  } else {
+    tasks = await Promise.all(taskIds.map((id) => api.getTask(apiKey, id, timeoutMs)));
+  }
+
+  return finalize({ tasks, model: pre.model, est, out, apiKey, runId, warnings: pre.warnings });
+}
+
+/** Polls until a terminal state or a timeout. */
+export async function pollUntilDone(apiKey, taskId, { pollSec = 10, waitTimeoutSec = 900, timeoutMs = 60_000 } = {}) {
+  const deadline = Date.now() + waitTimeoutSec * 1000;
+  let last = null;
+
+  while (Date.now() < deadline) {
+    last = await api.getTask(apiKey, taskId, timeoutMs);
+    if (api.TERMINAL_STATES.has(last.state)) {
+      if (last.state === 'fail') {
+        event('failed', { taskId, message: last.failMsg || last.failCode || 'generation failed' });
+      } else {
+        event('succeeded', { taskId, creditsConsumed: last.creditsConsumed, costTimeMs: last.costTimeMs });
+      }
+      return last;
+    }
+    event('progress', { taskId, state: last.state, progress: last.progress });
+    await sleep(pollSec * 1000);
+  }
+
+  throw new GcvError('TIMEOUT', `Task ${taskId} did not finish within ${waitTimeoutSec}s (last state: ${last?.state})`, {
+    retryable: true,
+    details: { taskId, lastState: last?.state, progress: last?.progress },
+  });
+}
+
+/** Download plus assembly of the §7 contract response. */
+async function finalize({ tasks, model, est, out, apiKey, runId, warnings, reused = false }) {
+  const { downloadTo } = await import('./http.mjs');
+  const result = [];
+  // The timestamp goes into the file name — not only into a subfolder or the
+  // ledger. The default download folder is flat (no per-date subfolder), so the
+  // file name is the only thing preventing a second generation of the same model
+  // on the same day from silently overwriting the first one's file.
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+
+  for (const [i, t] of tasks.entries()) {
+    let files = [];
+    if (out && t.state === 'success' && t.resultUrls.length) {
+      for (const [j, url] of t.resultUrls.entries()) {
+        const ext = guessExt(url, model.type);
+        const name = `${stamp}_${String(i + 1).padStart(2, '0')}${t.resultUrls.length > 1 ? `_${j + 1}` : ''}_${slug(model.id)}${ext}`;
+        const dest = join(out, name);
+        const saved = await downloadTo(url, dest);
+        files.push(saved.path);
+      }
+      event('downloaded', { taskId: t.taskId, files });
+    }
+
+    // On a reused result nothing was actually spent — the task was already
+    // written to the ledger by the first, real call. Recording it again here
+    // would double the totals in jobs/spend for no reason.
+    if (!reused && api.TERMINAL_STATES.has(t.state)) {
+      ledger.record({
+        model: model.id,
+        taskId: t.taskId,
+        runId,
+        state: t.state,
+        estCredits: est.creditsPerUnit,
+        creditsConsumed: t.creditsConsumed,
+      });
+    }
+
+    result.push({
+      taskId: t.taskId,
+      model: model.id,
+      state: t.state,
+      progress: t.progress,
+      estCredits: est.creditsPerUnit,
+      creditsConsumed: t.creditsConsumed,
+      estUsd: creditsToUsd(est.creditsPerUnit),
+      actualUsd: creditsToUsd(t.creditsConsumed),
+      resultUrls: t.resultUrls,
+      files,
+      failCode: t.failCode,
+      failMsg: t.failMsg,
+      costTimeMs: t.costTimeMs,
+    });
+  }
+
+  const consumed = result.reduce((s, r) => s + (r.creditsConsumed ?? 0), 0);
+  return {
+    reused,
+    tasks: result,
+    warnings,
+    totals: {
+      count: result.length,
+      succeeded: result.filter((r) => r.state === 'success').length,
+      failed: result.filter((r) => r.state === 'fail').length,
+      estCredits: est.estCredits,
+      creditsConsumed: consumed,
+      actualUsd: creditsToUsd(consumed),
+    },
+  };
+}
+
+function guessExt(url, type) {
+  const m = url.split('?')[0].match(/\.([a-z0-9]{2,4})$/i);
+  if (m) return `.${m[1].toLowerCase()}`;
+  return { image: '.png', video: '.mp4', audio: '.mp3' }[type] || '.bin';
+}
+
+const slug = (s) => s.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '').toLowerCase();
+
+export { extname };
