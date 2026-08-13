@@ -94,7 +94,39 @@ gcv-kie init
 | `gcv-kie prices [MODEL] [--type T] [--limit N]` | Все ценовые варианты и доплаты |
 | `gcv-kie schema MODEL [--raw]` | Поля `input`, допустимые значения, обязательность |
 | `gcv-kie pick <image\|video\|audio> [--quality draft\|good\|best] [--budget N] [--refs N]` | Подбор модели под задачу и бюджет |
+| `gcv-kie catalog add <docs-url\|slug>` | Добавить одну модель по её странице документации |
+| `gcv-kie catalog unset MODEL` | Снять запись, добавленную вручную |
+| `gcv-kie catalog disable MODEL` / `enable MODEL` | Запретить или разрешить вызов модели |
 | `gcv-kie catalog <list\|show\|refresh\|set\|import>` | Низкоуровневая правка кэша |
+
+`sync` подтягивает всё, что kie.ai отдаёт машинно. Если нужной модели там не
+оказалось — это не тупик: `catalog add` прочитает её страницу документации тем
+же парсером и добавит слаг, схему параметров, лимиты и цену из живого прайса.
+Ни одно значение не вводится руками, поэтому и ошибиться в нём негде.
+
+```bash
+gcv-kie catalog add qwen3/pro-text-to-image
+```
+
+Модели, добавленные вручную, лежат отдельно от скачанного каталога и переживают
+`sync`. Их значения имеют приоритет над скачанными — если kie.ai начнёт
+публиковать такую модель сам, `sync` предупредит об этом и предложит
+`catalog unset`.
+
+### Отключение моделей
+
+Модель можно выключить — например, чтобы дорогая никогда не попала в подбор, ни
+к тебе, ни к агенту:
+
+```bash
+gcv-kie catalog disable kling/v2-1-master-text-to-video
+```
+
+Выключенная модель пропадает из `models`, `prices` и `pick`, а `estimate` и
+`generate` отказываются с ней работать (код выхода 11). Ничего не удаляется:
+`catalog show` по-прежнему её показывает, `models --all` выводит вместе с
+пометкой `(off)`, `catalog enable` возвращает. Список выключенных лежит в
+`~/.gcv/cache/kie/disabled.json` и переживает `sync`.
 
 ### Генерация
 
@@ -254,7 +286,9 @@ gcv-kie generate --model z-image --prompt "cat" --wait --json
 | Путь | Что |
 |---|---|
 | `~/.gcv/config.json` | Конфиг, права 600 |
-| `~/.gcv/cache/kie/catalog.json` | Каталог моделей и цен |
+| `~/.gcv/cache/kie/catalog.json` | Каталог моделей и цен, целиком перезаписывается при `sync` |
+| `~/.gcv/cache/kie/overrides.json` | Модели, добавленные вручную. `sync` их не трогает |
+| `~/.gcv/cache/kie/disabled.json` | Выключенные модели. `sync` их не трогает |
 | `~/.gcv/ledger.jsonl` | Журнал трат, только дозапись |
 | `~/.gcv/idempotency.json` | Карта ключ → taskId |
 | `~/.gcv/output/` | Результаты по умолчанию |

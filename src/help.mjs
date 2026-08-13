@@ -131,20 +131,44 @@ export const COMMANDS = {
       'rarely, and re-parsing every model on each sync is wasted network.\n' +
       '--force clears that cache and re-parses everything.\n' +
       'The credit rate is derived from the price data and written to the config unless\n' +
-      'you set your own. Anything unmatched is shown separately, never invented.',
+      'you set your own. Anything unmatched is shown separately, never invented.\n' +
+      'Models added via `catalog set` are untouched: they live in their own file.',
     examples: [['gcv-kie sync', 'normal refresh, schemas younger than 30d are reused'], ['gcv-kie sync --force', 're-parse every schema']],
   },
 
   catalog: {
     group: 'Catalog',
     summary: 'Low-level operations on the catalog cache',
-    usage: 'gcv-kie catalog <list|show|refresh|set|import> [...]',
+    usage: 'gcv-kie catalog <list|show|refresh|add|set|unset|disable|enable|import> [...]',
     details:
       'For everyday work, models / prices / schema / sync are more convenient.\n' +
-      'This is manual cache editing: add a model, fix a price, import a batch.',
+      'This is manual cache editing: add a model, fix a price, import a batch.\n\n' +
+      'PREFER `catalog add`. It takes a docs.kie.ai page (or a model slug, or a\n' +
+      'kie.ai link carrying one) and reads the slug, the parameter schema and the\n' +
+      'limits out of the page\'s own OpenAPI block, then takes the price from the\n' +
+      'live price list. Nothing is typed in, so nothing can be mistyped or made up.\n' +
+      '`catalog set` is the fallback for models kie.ai documents nowhere — there the\n' +
+      'numbers come from a person, and a wrong one silently distorts every estimate.\n' +
+      'A model with no price found is still added: estimate then refuses to guess.\n\n' +
+      '`disable` switches a model off: it drops out of models/prices/pick, and\n' +
+      'estimate and generate refuse it outright. Nothing is deleted — `show` still\n' +
+      'displays it, `--all` lists it, `enable` brings it back. Use it to keep an\n' +
+      'expensive or unwanted model from ever being picked, by you or by an agent.\n\n' +
+      'set/import write to a SEPARATE file (~/.gcv/cache/kie/overrides.json), which\n' +
+      'sync never overwrites — otherwise every refresh would delete models you added\n' +
+      'because kie.ai does not publish them. Manual values win over fetched ones, so a\n' +
+      'model kie.ai later starts publishing keeps your price until catalog unset drops\n' +
+      'the entry. sync names those models when it finds them.',
     examples: [
+      ['gcv-kie catalog add https://docs.kie.ai/market/qwen3-pro/text-to-image', 'add from its docs page'],
+      ['gcv-kie catalog add qwen3/pro-text-to-image', 'same, by slug'],
       ['gcv-kie catalog set --model my/model --type image --credits 5', 'add a model by hand'],
+      ['gcv-kie catalog disable kling/v2-1-master-text-to-video', 'never call this one'],
+      ['gcv-kie catalog enable kling/v2-1-master-text-to-video', 'allow it again'],
+      ['gcv-kie models --all', 'listing including switched-off models'],
+      ['gcv-kie catalog unset my/model', 'drop the manual entry, go back to live data'],
       ['gcv-kie catalog import ./models.json', 'import a batch'],
+      ['gcv-kie catalog import ./models.json --replace', 'replace all manual entries with the file'],
     ],
   },
 

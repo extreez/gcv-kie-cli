@@ -63,6 +63,37 @@ const UNIT_CANON = [
   [/per\s+request/i, 'per_request'],
 ];
 
+/**
+ * kie.ai carries the exact slug in the anchor's query string for roughly half of
+ * the price rows:
+ *
+ *   https://kie.ai/qwen-image-3?model=qwen3%2Fpro-image-to-image
+ *
+ * This is the only place in the whole price list where a machine-readable
+ * identifier appears — `modelDescription` is a shop-window name ("Qwen image 3.0
+ * Pro, output, 2K"). Matching by name is a heuristic and it misses; this is an
+ * identity and it cannot.
+ */
+export function slugFromAnchor(anchor) {
+  const m = String(anchor ?? '').match(/[?&]model=([^&#]+)/);
+  if (!m) return null;
+  let slug;
+  try {
+    slug = decodeURIComponent(m[1]).trim();
+  } catch {
+    return null; // a malformed escape sequence is not a slug
+  }
+  return slug.includes('/') ? slug : null;
+}
+
+/** Some rows put the slug straight into modelDescription: "bytedance/seedance-2-5, 720p". */
+const SLUG_SHAPE = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._/-]*$/i;
+
+export function slugFromDescription(base) {
+  const s = String(base ?? '').trim();
+  return SLUG_SHAPE.test(s) ? s : null;
+}
+
 export function normalizeUnit(raw) {
   const s = String(raw ?? '').replace(/\s+/g, ' ').trim();
   if (!s) return null;
@@ -92,9 +123,12 @@ export async function fetchPricing({ timeoutMs = 30_000, onProgress } = {}) {
     const u = normalizeUnit(r.creditUnit);
     const credits = Number(r.creditPrice);
     const usd = Number(r.usdPrice);
+    const base = String(r.modelDescription ?? '').split(',')[0].trim();
     return {
       display: String(r.modelDescription ?? '').trim(),
-      base: String(r.modelDescription ?? '').split(',')[0].trim(),
+      base,
+      // Exact slug when the source gives one, null when it only gives a name.
+      slug: slugFromAnchor(r.anchor) ?? slugFromDescription(base),
       variant: String(r.modelDescription ?? '').split(',').slice(1).join(',').trim() || null,
       category: r.interfaceType ?? null,
       vendor: r.provider ?? null,
@@ -385,12 +419,30 @@ function buildFamilyIndex(specs) {
 }
 
 /**
+ * @param {Map<string, object>} bySlug every parsed spec, keyed by its exact slug
  * @returns {object[]} the specs a price row belongs to. An empty array means the
  * match failed. Assigning a price by guesswork is forbidden: an empty result is
  * more honest than a wrong one.
  */
-function matchSpecs(row, index) {
-  const candidates = [row.base, row.anchor?.split('/').pop(), row.display];
+function matchSpecs(row, index, bySlug) {
+  // The source named the model outright — take it and skip the guessing entirely.
+  if (row.slug) {
+    const exact = bySlug.get(row.slug);
+    if (exact) return [exact];
+    // A slug we have no docs page for. Falling back to the name heuristic here
+    // would be actively harmful: "qwen3/pro-image-to-image" would land on
+    // "qwen3/pro-text-to-image" through the shared family key and quietly put
+    // the wrong price on a real model. An explicit name that we cannot resolve
+    // means the model is missing, not that some neighbour will do.
+    return [];
+  }
+
+  // No machine-readable slug, so back to matching names. The anchor's last path
+  // segment belongs here: for rows like "Qwen z-image, text-to-image, 1.0s" the
+  // product URL (kie.ai/z-image) is the only thing that names the model at all —
+  // the display text names the vendor and the mode instead.
+  const anchorTail = String(row.anchor ?? '').split(/[?#]/)[0].replace(/\/+$/, '').split('/').pop();
+  const candidates = [row.base, anchorTail, row.display];
 
   let family = null;
   for (const c of candidates) {
@@ -644,11 +696,24 @@ export async function buildCatalog({ timeoutMs = 30_000, onProgress, previousMod
     });
   }
 
+  const specBySlug = new Map(specs.map((s) => [s.slug, s]));
+
   const unmatched = [];
   for (const row of pricing.rows) {
-    const matched = matchSpecs(row, index);
+    const matched = matchSpecs(row, index, specBySlug);
     if (!matched.length) {
-      unmatched.push({ display: row.display, credits: row.credits, unit: row.unit, usd: row.usd, category: row.category });
+      unmatched.push({
+        display: row.display,
+        // Present = kie.ai names the model but publishes no docs page for it.
+        // These are the rows worth acting on: the slug is known, so the model
+        // can be added deliberately (`catalog add`) instead of guessed at.
+        slug: row.slug ?? null,
+        anchor: row.anchor ?? null,
+        credits: row.credits,
+        unit: row.unit,
+        usd: row.usd,
+        category: row.category,
+      });
       continue;
     }
     for (const spec of matched) {
@@ -667,6 +732,9 @@ export async function buildCatalog({ timeoutMs = 30_000, onProgress, previousMod
 
   const models = [...byslug.values()];
   const withPrice = models.filter((m) => m.price.credits != null).length;
+  // Split the leftovers: rows naming a slug we have no page for are actionable,
+  // rows carrying only a shop-window name are not.
+  const unmatchedNamed = [...new Set(unmatched.filter((u) => u.slug).map((u) => u.slug))];
 
   return {
     models,
@@ -684,8 +752,11 @@ export async function buildCatalog({ timeoutMs = 30_000, onProgress, previousMod
       withPrice,
       withoutPrice: models.length - withPrice,
       unmatchedPrices: unmatched.length,
+      unmatchedNamed: unmatchedNamed.length,
+      pricedBySlug: pricing.rows.filter((r) => r.slug).length,
     },
     unmatched,
+    unmatchedNamed,
     failed,
     fetchedAt: pricing.fetchedAt,
   };

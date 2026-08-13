@@ -14,7 +14,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /**
  * @param {string} url
  * @param {{method?: string, apiKey: string, body?: object, formData?: FormData,
- *          timeoutMs?: number, retries?: number, context?: string}} opts
+ *          timeoutMs?: number, retries?: number, context?: string,
+ *          model?: string}} opts model is passed on to the error builder, which
+ *          words access failures differently when a specific model was involved.
  */
 export async function request(url, opts) {
   const {
@@ -25,6 +27,7 @@ export async function request(url, opts) {
     timeoutMs = DEFAULT_TIMEOUT_MS,
     retries = 0,
     context = '',
+    model,
   } = opts;
 
   const headers = { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' };
@@ -74,7 +77,7 @@ export async function request(url, opts) {
       const bodyCode = json?.code;
       const bodyOk = bodyCode === undefined || bodyCode === 200 || json?.success === true;
       if (!res.ok || !bodyOk) {
-        lastError = fromHttp(res.ok ? bodyCode : res.status, json, context);
+        lastError = fromHttp(res.ok ? bodyCode : res.status, json, context, { model });
         if (lastError.retryable && attempt < retries) continue;
         throw lastError;
       }

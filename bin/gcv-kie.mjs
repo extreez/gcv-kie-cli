@@ -15,7 +15,7 @@ import { EXIT, GcvError, usage, notSupported } from '../src/errors.mjs';
 import { initOutput, ok, fail, table, color, event } from '../src/output.mjs';
 import { COMMANDS, ALIASES, renderOverview, renderCommand } from '../src/help.mjs';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 
 // ── argument parsing ─────────────────────────────────────────────────────────
 
@@ -23,7 +23,7 @@ const REPEATABLE = new Set(['ref', 'file']);
 const BOOLEAN = new Set([
   'json', 'quiet', 'verbose', 'no-color', 'yes', 'dry-run', 'wait',
   'force', 'replace', 'help', 'version', 'refresh',
-  'raw', 'failed', 'by-model', 'no-download',
+  'raw', 'failed', 'by-model', 'no-download', 'all',
 ]);
 
 function parseArgs(argv) {
@@ -107,7 +107,8 @@ const commands = {
       ok: !cat.isStale,
       detail: cat.seeded
         ? 'seed only, no prices — run `catalog refresh`'
-        : `${cat.models.length} models, refreshed ${cat.fetchedAt}${cat.isStale ? ' (stale)' : ''}`,
+        : `${cat.models.length} models, refreshed ${cat.fetchedAt}${cat.isStale ? ' (stale)' : ''}` +
+          (cat.manual ? `, ${cat.manual} entered by hand` : ''),
     });
 
     const rate = cfg.creditUsdRate();
@@ -159,6 +160,8 @@ const commands = {
 
     if (sub === 'set') {
       if (!flags.model) throw usage('gcv-kie catalog set --model <id> [--type image] [--credits N] ...');
+      // A hand-entered model is stored separately from the fetched catalog and
+      // wins over it — see the comment at the top of src/catalog.mjs.
       const entry = {
         id: flags.model,
         type: flags.type ?? null,
@@ -176,7 +179,56 @@ const commands = {
         verified: flags.verified !== 'false',
       };
       const saved = catalog.upsert(entry);
-      return ok({ model: saved }, {}, (d) => `${color.green('✓')} stored: ${d.model.id}`);
+      return ok({ model: saved }, {}, (d) =>
+        `${color.green('✓')} stored by hand: ${d.model.id}\n` +
+        color.dim(`  Kept apart from the fetched catalog — gcv-kie sync will not remove it.\n`) +
+        color.dim(`  Undo: gcv-kie catalog unset ${d.model.id}`),
+      );
+    }
+
+    if (sub === 'add') {
+      const ref = positional[1] || flags.url || flags.model;
+      if (!ref) throw usage('gcv-kie catalog add <docs-url | model-slug>');
+      const r = await catalog.addFromDocs(ref, { timeoutMs: num(flags.timeout) * 1000 || 30_000 });
+      return ok(r, {}, (d) => {
+        const m = d.model;
+        const price = d.priced
+          ? `${m.price.credits}${m.price.creditsMax !== m.price.credits ? `–${m.price.creditsMax}` : ''} credits ${m.price.unit ?? ''}`
+          : color.yellow('unknown — estimate will refuse to guess');
+        return (
+          `${color.green('✓')} added from the docs: ${color.bold(m.id)}\n` +
+          `  type     ${m.type ?? '—'}${m.modes?.length ? color.dim(`  (${m.modes.join(', ')})`) : ''}\n` +
+          `  price    ${price} ${color.dim(`from ${d.priceRows} price row(s)`)}\n` +
+          `  schema   ${m.inputSchema ? `${Object.keys(m.inputSchema).length} fields` : '—'}\n` +
+          `  source   ${color.dim(d.url)}\n\n` +
+          color.dim('Every value was read from the page, none typed in. Kept across sync.')
+        );
+      });
+    }
+
+    if (sub === 'disable' || sub === 'enable') {
+      const id = positional[1] || flags.model;
+      if (!id) throw usage(`gcv-kie catalog ${sub} <model>`);
+      const r = catalog.setEnabled(id, sub === 'enable');
+      return ok(r, {}, (d) =>
+        d.disabled
+          ? `${color.yellow('○')} switched off: ${d.model}${d.changed ? '' : color.dim(' (already was)')}\n` +
+            color.dim('  Hidden from models/pick, and generate will refuse it. Survives sync.')
+          : `${color.green('●')} switched on: ${d.model}${d.changed ? '' : color.dim(' (already was)')}`,
+      );
+    }
+
+    if (sub === 'unset') {
+      const id = positional[1] || flags.model;
+      if (!id) throw usage('gcv-kie catalog unset <model>');
+      const removed = catalog.unset(id);
+      return ok({ model: id, removed }, {}, (d) =>
+        d.removed
+          ? `${color.green('✓')} manual entry removed: ${d.model}\n` +
+            color.dim('  From now on the model is whatever kie.ai says — or absent, if kie.ai says nothing.')
+          : `${color.yellow('!')} ${d.model} was not entered by hand — nothing to remove.\n` +
+            color.dim('  Fetched models are not deleted one by one: they come back on the next sync.'),
+      );
     }
 
     if (sub === 'import') {
@@ -186,11 +238,14 @@ const commands = {
       const entries = Array.isArray(raw) ? raw : raw.models || [];
       if (!entries.length) throw usage('No models in the file (expected an array or {models: []})');
       const r = catalog.importModels(entries, { replace: !!flags.replace });
-      return ok(r, {}, (d) => `${color.green('✓')} catalog now holds ${d.count} models`);
+      return ok(r, {}, (d) =>
+        `${color.green('✓')} imported ${d.added}, ${d.manual} manual models total\n` +
+        color.dim(`  Catalog now holds ${d.count} models counting the fetched ones.`),
+      );
     }
 
     // list by default
-    const r = catalog.list({ type: flags.type, mode: flags.mode, query: flags.query });
+    const r = catalog.list({ type: flags.type, mode: flags.mode, query: flags.query, includeDisabled: !!flags.all });
     return ok(r, {}, (d) => {
       const head = d.staleness.seeded
         ? color.yellow('Catalog is empty — this is a seed without prices. Run: gcv-kie catalog refresh\n\n')
@@ -248,8 +303,12 @@ const commands = {
   },
 
   async generate(flags) {
-    const { key, source } = cfg.requireApiKey(flags['api-key']);
     if (!flags.model) throw usage('gcv-kie generate --model <id> --prompt <text> [--wait] [--out DIR] [--no-download]');
+    // Before the key: a model switched off here is not going to be called
+    // whatever the key says, and "set up an API key first" would be a
+    // misleading answer to "why did nothing happen".
+    catalog.assertEnabled(flags.model);
+    const { key, source } = cfg.requireApiKey(flags['api-key']);
 
     // Fetch the balance up front — the safety check needs it before createTask.
     // With --dry-run we touch no network at all: a check must cost nothing and never hang.
@@ -528,15 +587,35 @@ const commands = {
         `  ${String(s.withPrice).padStart(4)} with a price from the price list ${color.dim('(prices are always refreshed in full)')}\n` +
         `  ${String(s.specsFetched).padStart(4)} schemas fetched anew, ${s.specsReused} reused from cache ${color.dim('(TTL 30d)')}\n` +
         `  ${String(s.withoutPrice).padStart(4)} ${color.yellow('without a price')} — no estimate can be built for those\n` +
+        `  ${String(s.pricedBySlug).padStart(4)} price rows carried an exact slug ${color.dim('(matched without guessing)')}\n` +
         `  ${String(s.unmatchedPrices).padStart(4)} price rows not matched to any model\n` +
+        (s.unmatchedNamed
+          ? `  ${String(s.unmatchedNamed).padStart(4)} of those name a model kie.ai publishes no docs page for\n`
+          : '') +
+        (d.manual ? `  ${String(d.manual).padStart(4)} entered by hand, kept as they were ${color.dim('(catalog unset removes one)')}\n` : '') +
+        (d.retired?.length
+          ? `  ${String(d.retired.length).padStart(4)} added earlier by catalog add, now covered by sync ${color.dim('— dropped')}\n`
+          : '') +
         (d.rateApplied ? `\n  rate: 1 credit = ${d.rateApplied} ${color.dim(`(derived from ${d.rate.samples} rows, ${Math.round(d.rate.confidence * 100)}% agreement)`)}\n` : '') +
+        (d.shadowed?.length
+          ? `\n${color.yellow('!')} kie.ai now publishes ${d.shadowed.length} of your hand-entered models, ` +
+            `and your values still win:\n` +
+            d.shadowed.map((id) => `    ${id}`).join('\n') +
+            `\n  ${color.dim('Drop the manual entry to use the live price: gcv-kie catalog unset ' + d.shadowed[0])}\n`
+          : '') +
+        (d.unmatchedNamed?.length
+          ? `\n${color.dim('Named but undocumented — add one deliberately with catalog add:')}\n` +
+            d.unmatchedNamed.slice(0, 10).map((s) => `    ${s}`).join('\n') +
+            (d.unmatchedNamed.length > 10 ? `\n    ${color.dim(`… and ${d.unmatchedNamed.length - 10} more, full list in --json`)}` : '') +
+            '\n'
+          : '') +
         `\n${color.dim('Nothing unmatched is invented — see the unmatched/failed fields in --json')}`
       );
     });
   },
 
   async models(flags) {
-    const r = catalog.list({ type: flags.type, mode: flags.mode, query: flags.search ?? flags.query });
+    const r = catalog.list({ type: flags.type, mode: flags.mode, query: flags.search ?? flags.query, includeDisabled: !!flags.all });
     const limit = num(flags.limit, 'limit') ?? 40;
     let models = r.models;
     if (flags.sort === 'price') {
@@ -546,17 +625,21 @@ const commands = {
     }
     const shown = models.slice(0, limit);
 
-    return ok({ models: shown, total: models.length, staleness: r.staleness }, {}, (d) => {
+    return ok({ models: shown, total: models.length, hiddenDisabled: r.hiddenDisabled, staleness: r.staleness }, {}, (d) => {
       const head = staleHeader(d.staleness);
       const body = table(shown, [
-        { title: 'MODEL', get: (m) => m.id },
+        { title: 'MODEL', get: (m) => (m.disabled ? color.dim(`${m.id} (off)`) : m.id) },
         { title: 'TYPE', get: (m) => m.type ?? '—' },
         { title: 'PRICE', get: (m) => priceCell(m.price) },
         { title: 'USD', get: (m) => usdCell(m.price) },
         { title: 'REFS', get: (m) => m.limits.maxRefs ?? '—' },
       ]);
       const tail = d.total > shown.length ? color.dim(`\n\nShowing ${shown.length} of ${d.total}. More: --limit ${d.total}`) : '';
-      return head + body + tail;
+      // A switched-off model must never read as "gone from kie.ai".
+      const off = d.hiddenDisabled
+        ? color.dim(`\n${tail ? '' : '\n'}${d.hiddenDisabled} model(s) switched off and hidden. Show them: --all`)
+        : '';
+      return head + body + tail + off;
     });
   },
 
@@ -590,7 +673,7 @@ const commands = {
       });
     }
 
-    const r = catalog.list({ type: flags.type });
+    const r = catalog.list({ type: flags.type, includeDisabled: !!flags.all });
     const priced = r.models.filter((m) => m.price.credits != null).sort((a, b) => a.price.credits - b.price.credits);
     const shown = priced.slice(0, num(flags.limit, 'limit') ?? 30);
     return ok({ models: shown, total: priced.length, staleness: r.staleness }, {}, (d) =>

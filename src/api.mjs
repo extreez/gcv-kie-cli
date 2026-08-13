@@ -51,6 +51,9 @@ export async function createTask(apiKey, { model, input, callBackUrl }, timeoutM
     timeoutMs,
     retries: 0,
     context: `createTask ${model}`,
+    // Lets the error builder tell "bad key" apart from "key without access to
+    // this model" — kie.ai returns the same status for both.
+    model,
   });
 
   const taskId = json?.data?.taskId ?? json?.data?.task_id ?? json?.taskId;

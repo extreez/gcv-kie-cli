@@ -47,6 +47,9 @@ function applyRequiredDefaults(model, input) {
  */
 export function preflight({ model: modelId, input, refs = [], count = 1 }) {
   const warnings = [];
+  // Before anything else: a switched-off model must not reach validation, let
+  // alone createTask. This is the guard the switch exists for.
+  catalog.assertEnabled(modelId);
   const { model, staleness } = catalog.show(modelId);
   input = applyRequiredDefaults(model, input);
 
@@ -130,6 +133,9 @@ export function preflight({ model: modelId, input, refs = [], count = 1 }) {
  * estimate is more dangerous than overstating it. An unknown price stays unknown.
  */
 export function estimate({ model: modelId, count = 1, input = {}, refs = [] }) {
+  // Costing a model you have forbidden yourself to call is a trap: the number
+  // looks like a plan, and the plan cannot be carried out.
+  catalog.assertEnabled(modelId);
   const { model, staleness } = catalog.show(modelId);
   const price = model.price ?? {};
 
