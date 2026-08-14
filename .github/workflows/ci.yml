@@ -40,6 +40,12 @@ jobs:
           done
           echo "all modules parse"
 
+      # Юнит-тесты на нативном node --test, без зависимостей. Платных вызовов в
+      # них нет: kie.ai подменяется локальным стабом через KIE_BASE_URL.
+      - name: unit tests
+        shell: bash
+        run: npm test
+
       # Изолированный GCV_HOME: тесты не трогают реальный конфиг и журнал трат.
       - name: help and version
         shell: bash

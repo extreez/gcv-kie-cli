@@ -22,6 +22,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { CATALOG_PATH, CACHE_DIR, ensureHome, creditsToUsd, creditUsdRate, setConfigValue, SERVICE } from './config.mjs';
 import { GcvError, validation } from './errors.mjs';
+import { refLimits } from './registry.mjs';
 
 const TTL_DAYS = 7;
 
@@ -181,6 +182,10 @@ export function normalizeModel(m) {
   if (!m?.id) throw validation('Model entry has no id field');
   const credits = m.price?.credits ?? null;
   const creditsMax = m.price?.creditsMax ?? credits;
+  // A catalog written before `refField` existed still carries the schema the
+  // field is derived from, so it is re-derived on read rather than demanding a
+  // re-sync. Nothing is invented here: the answer comes from the stored schema.
+  const derivedRefs = refLimits(m.inputSchema ?? {});
   return {
     id: String(m.id),
     provider: 'kie',
@@ -201,7 +206,11 @@ export function normalizeModel(m) {
     },
     priceVariants: m.priceVariants ?? null,
     limits: {
-      maxRefs: m.limits?.maxRefs ?? null,
+      // Which input field takes reference images, null when the model takes
+      // none. This — not maxRefs — is the answer to "does it accept refs":
+      // maxRefs null means "no limit declared" for a model that does accept them.
+      refField: m.limits?.refField ?? derivedRefs.refField,
+      maxRefs: m.limits?.maxRefs ?? derivedRefs.maxRefs,
       maxPromptChars: m.limits?.maxPromptChars ?? null,
       aspectRatios: m.limits?.aspectRatios ?? null,
       maxDurationSec: m.limits?.maxDurationSec ?? null,
@@ -227,6 +236,9 @@ export function normalizeModel(m) {
     // specFetchedAt — freshness of the SCHEMA (its own longer TTL, see registry.mjs).
     fetchedAt: m.fetchedAt ?? new Date().toISOString(),
     specFetchedAt: m.specFetchedAt ?? m.fetchedAt ?? null,
+    // Which parser version read the schema. Kept so the next sync knows whether
+    // the cached parse is still trustworthy — see SPEC_PARSER in registry.mjs.
+    specParser: m.specParser ?? null,
   };
 }
 
@@ -367,6 +379,7 @@ export async function addFromDocs(ref, { timeoutMs = 30_000 } = {}) {
     source: spec.source,
     verified: true,
     fromDocs: true,
+    specParser: spec.specParser,
   };
   classifyPrice(model);
 
@@ -537,6 +550,10 @@ export async function refresh({ timeoutMs = 30_000, onProgress, force = false } 
     // Unlike the rest of `unmatched` these are actionable: the id is exact, so
     // `catalog add` can go and fetch whatever the service does publish.
     unmatchedNamed: built.unmatchedNamed,
+    // Models whose mode says "takes an image" while their schema offers no field
+    // for one. Reported rather than hidden: this is the shape the "references
+    // silently ignored" bug takes when it comes back.
+    imageInputMissing: built.imageInputMissing,
     failed: built.failed.slice(0, 20),
   };
 }

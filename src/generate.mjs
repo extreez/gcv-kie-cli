@@ -11,12 +11,15 @@ import { existsSync } from 'node:fs';
 import * as api from './api.mjs';
 import * as catalog from './catalog.mjs';
 import * as ledger from './ledger.mjs';
-import { resolvePrice } from './registry.mjs';
+import { resolvePrice, modelRefField, refFieldDef, countInputRefs, detectInputFileFields } from './registry.mjs';
 import { creditsToUsd } from './config.mjs';
 import { GcvError, validation, budget } from './errors.mjs';
 import { event, debug } from './output.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** --input may carry a reference field as a single URL or as a list of them. */
+const toArray = (v) => (v == null ? [] : Array.isArray(v) ? v : [v]);
 
 /**
  * Fills in required schema fields for which the model already documents a
@@ -66,10 +69,49 @@ export function preflight({ model: modelId, input, refs = [], count = 1 }) {
   }
 
   const lim = model.limits || {};
-  if (lim.maxRefs != null && refs.length > lim.maxRefs) {
+  const refField = modelRefField(model);
+  // A reference with nowhere to go must stop HERE, before createTask. Sending it
+  // to image_urls regardless — which is what this code used to do — produces a
+  // paid generation that ignored the reference and says nothing about it.
+  if (refs.length && !refField) {
+    // A model can still take a FILE without taking a reference image — a video
+    // to restyle, an audio track to lip-sync. Naming that field turns a dead end
+    // into the next command to run.
+    const files = detectInputFileFields(model.inputSchema).filter((f) => f.kind !== 'image');
     throw validation(
-      `Model ${model.id} accepts at most ${lim.maxRefs} references, ${refs.length} given`,
-      { maxRefs: lim.maxRefs, given: refs.length },
+      `Model ${model.id} does not accept reference images: its schema has no input-image field, ` +
+        `so ${refs.length === 1 ? 'the reference' : `all ${refs.length} references`} would be dropped ` +
+        `and the generation billed without ${refs.length === 1 ? 'it' : 'them'}. ` +
+        (files.length
+          ? `It does take ${files.map((f) => `${f.name}${f.kind ? ` (${f.kind})` : ''}`).join(', ')} — ` +
+            `pass that through --input '{"${files[0].name}": "https://..."}'.`
+          : model.inputSchema
+            ? `Models that do take references: gcv-kie models --mode image-to-image (or --mode image-to-video).`
+            : `Its schema was never parsed — refresh it (gcv-kie sync), or name the field by hand: ` +
+              `gcv-kie catalog set --model ${model.id} --ref-field image_urls.`),
+      { refField: null, given: refs.length, inputFileFields: files },
+    );
+  }
+  // The catalog named a field the schema does not have — a typo in `catalog set
+  // --ref-field`, or a schema that changed under a manual entry. Sending to it
+  // would be the original bug with extra steps: accepted, billed, ignored.
+  if (refs.length && model.inputSchema && !refFieldDef(model)) {
+    throw validation(
+      `Model ${model.id} declares refField "${refField}", but its schema has no such field ` +
+        `(it has: ${Object.keys(model.inputSchema).join(', ')}). Sending references there would be ` +
+        `accepted and billed, and they would be ignored. Fix the entry: ` +
+        `gcv-kie catalog set --model ${model.id} --ref-field <field>, or drop it: gcv-kie catalog unset ${model.id}.`,
+      { refField, schemaFields: Object.keys(model.inputSchema) },
+    );
+  }
+  // Images already sitting in the model's own field count towards the limit:
+  // --ref does not replace them, it is appended to them.
+  const totalRefs = refs.length + countInputRefs(model, input);
+  if (lim.maxRefs != null && totalRefs > lim.maxRefs) {
+    throw validation(
+      `Model ${model.id} accepts at most ${lim.maxRefs} references, ${totalRefs} given` +
+        (totalRefs > refs.length ? ` (${refs.length} via --ref, ${totalRefs - refs.length} already in --input.${refField})` : ''),
+      { maxRefs: lim.maxRefs, given: totalRefs, viaRef: refs.length, refField },
     );
   }
   const prompt = input?.prompt;
@@ -93,7 +135,9 @@ export function preflight({ model: modelId, input, refs = [], count = 1 }) {
       given: dur,
     });
   }
-  if (!prompt && !input?.image_urls?.length && !refs.length) {
+  // "Nothing to generate from" is asked of the model's own reference field, not
+  // of image_urls: for nano-banana-pro the images sit in image_input.
+  if (!prompt && !countInputRefs(model, input) && !refs.length) {
     throw validation('Need --prompt, or at least one --ref/--input with model parameters');
   }
   if (count < 1 || count > 50) {
@@ -106,7 +150,13 @@ export function preflight({ model: modelId, input, refs = [], count = 1 }) {
     }
   }
 
-  const missingRequired = (model.required || []).filter((f) => input[f] === undefined);
+  // A required reference field is satisfied by --ref: the URLs are put there
+  // after this check and before createTask. Without this, recraft's `image` —
+  // required AND the reference field — refused every call that passed --ref.
+  const filledByRefs = refs.length && refField ? refField.trim().toLowerCase() : null;
+  const missingRequired = (model.required || []).filter(
+    (f) => input[f] === undefined && String(f).trim().toLowerCase() !== filledByRefs,
+  );
   if (missingRequired.length) {
     throw validation(
       `Model ${model.id} requires field(s) with no default: ${missingRequired.join(', ')}. ` +
@@ -115,7 +165,7 @@ export function preflight({ model: modelId, input, refs = [], count = 1 }) {
     );
   }
 
-  return { ok: true, warnings, model, input };
+  return { ok: true, warnings, model, input, refField };
 }
 
 /**
@@ -159,8 +209,9 @@ export function estimate({ model: modelId, count = 1, input = {}, refs = [] }) {
   const batch = price.batch && price.batch > 1 ? price.batch : 1;
   if (batch > 1) units = Math.ceil(units / batch);
 
-  // Separate surcharge for input images, where the service charges one.
-  const refCount = refs.length + (input.image_urls?.length ?? 0);
+  // Separate surcharge for input images, where the service charges one. Images
+  // passed through --input count too — in whichever field this model names them.
+  const refCount = refs.length + countInputRefs(model, input);
   const surcharge = price.inputSurcharge?.credits ? price.inputSurcharge.credits * refCount : 0;
 
   const estCredits = perUnit == null ? null : perUnit * units + surcharge;
@@ -319,6 +370,9 @@ export async function generate(apiKey, opts) {
       dryRun: true,
       tasks: [],
       estimate: est,
+      // Where the references WOULD go. A dry run that hides this cannot answer
+      // the one question worth asking before paying: will the model see them?
+      refField: refs.length ? pre.refField : null,
       warnings: pre.warnings,
       totals: { estCredits: est.estCredits, creditsConsumed: 0, actualUsd: 0 },
     };
@@ -327,7 +381,19 @@ export async function generate(apiKey, opts) {
   // References go after preflight but before createTask: uploading is free.
   if (refs.length) {
     const urls = await resolveRefs(apiKey, refs, timeoutMs);
-    input.image_urls = [...(input.image_urls || []), ...urls];
+    // Into the field THIS model documents, not into a hardcoded image_urls.
+    // preflight has already refused the case where there is no such field, so by
+    // here one exists. Getting this wrong is not a failed request: kie accepts
+    // the task, charges for it, and generates from the prompt alone.
+    const field = pre.refField;
+    const def = refFieldDef(pre.model);
+    // Array field → append to whatever --input already put there. Single-URL
+    // field (first_frame_url, recraft's image) → one value. Without a parsed
+    // schema the shape follows the declared limit: maxRefs 1 means one URL, not
+    // a list of one.
+    const isArray = def ? def.type === 'array' : (pre.model.limits?.maxRefs ?? 0) !== 1;
+    input[field] = isArray ? [...(toArray(input[field])), ...urls] : urls[0];
+    debug(`refs → input.${field} (${isArray ? `${urls.length} appended` : 'single URL'})`);
   }
 
   const key = userKey || ledger.idempotencyKey({ model: modelId, input, count });

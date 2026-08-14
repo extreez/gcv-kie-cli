@@ -163,6 +163,7 @@ export const COMMANDS = {
       ['gcv-kie catalog add https://docs.kie.ai/market/qwen3-pro/text-to-image', 'add from its docs page'],
       ['gcv-kie catalog add qwen3/pro-text-to-image', 'same, by slug'],
       ['gcv-kie catalog set --model my/model --type image --credits 5', 'add a model by hand'],
+      ['gcv-kie catalog set --model my/model --ref-field image_input --max-refs 8', 'name the field --ref goes into'],
       ['gcv-kie catalog disable kling/v2-1-master-text-to-video', 'never call this one'],
       ['gcv-kie catalog enable kling/v2-1-master-text-to-video', 'allow it again'],
       ['gcv-kie models --all', 'listing including switched-off models'],
@@ -211,7 +212,12 @@ export const COMMANDS = {
       '  ~/.gcv/output             the default when nothing is set, created automatically\n' +
       '  --no-download             skip the download for this call\n' +
       '  gcv-kie config set download.enabled false   never download until you turn it back on\n\n' +
-      'Local paths in --ref are uploaded automatically; the link lives 3 days.',
+      'Local paths in --ref are uploaded automatically; the link lives 3 days.\n\n' +
+      'References go into the input field the model itself documents — image_urls\n' +
+      'for one model, image_input, reference_image_urls or first_frame_url for the\n' +
+      'next (limits.refField in the catalog says which). A model with no such field\n' +
+      'is refused with code 11 before any money is spent, instead of being sent a\n' +
+      'reference it would silently ignore. --dry-run prints the field it would use.',
     examples: [
       ['gcv-kie generate --model google/nano-banana --prompt "ginger cat in a spacesuit" --wait --max-cost 20', 'downloads into the default folder'],
       ['gcv-kie generate --model google/nano-banana --prompt "..." --out ./out --wait --max-cost 20', 'download into a specific folder'],

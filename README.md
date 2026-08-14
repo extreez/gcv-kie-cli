@@ -177,7 +177,7 @@ gcv-kie catalog disable kling/v2-1-master-text-to-video
 | `--model ID` | Обязателен |
 | `--prompt TEXT` | Текст запроса |
 | `--input JSON\|@file` | Параметры модели, мержатся поверх `--prompt` |
-| `--ref URL\|PATH` | Референс, повторяемый. Локальные пути заливаются автоматически |
+| `--ref URL\|PATH` | Референс, повторяемый. Локальные пути заливаются автоматически. Ссылка кладётся в поле, которое объявляет сама модель (`limits.refField`) — см. ниже |
 | `--count N` | Количество генераций |
 | `--out DIR` | Куда скачивать |
 | `--no-download` | Не скачивать на этот вызов |
@@ -187,6 +187,37 @@ gcv-kie catalog disable kling/v2-1-master-text-to-video
 | `--idempotency-key K` | Явный ключ защиты от повтора |
 | `--force` | Игнорировать защиту от повтора |
 | `--run-id ID` | Метка рана для журнала трат |
+
+### Референсы: куда они уходят
+
+У kie.ai нет одного имени для входной картинки. Из 135 моделей 76 принимают
+референсы, и называют поле по-разному: `image_url` у 29, `image_urls` у 19,
+`input_urls` у 9, `reference_image_urls` у 6, `reference_image` у 5, дальше
+`image_input`, `image`, `first_frame_url`, `image_references`.
+
+Знать это наизусть не нужно: `--ref` кладёт ссылки в поле, которое каталог
+прочитал из схемы модели.
+
+```bash
+gcv-kie catalog show nano-banana-pro --json   # limits.refField: "image_input"
+```
+
+```bash
+gcv-kie generate --model nano-banana-pro --prompt "..." --ref ./cat.png --dry-run
+```
+
+Последняя строка `--dry-run` покажет `references → input.image_input`.
+
+Читать каталог так:
+
+| `refField` | `maxRefs` | Значит |
+|---|---|---|
+| `"image_input"` | `8` | принимает, не больше восьми |
+| `"image_urls"` | `null` | принимает, лимит не объявлен (в таблицах — `1+`) |
+| `null` | `null` | не принимает: `--ref` отклоняется с кодом 11 |
+
+Отказ происходит **до** создания задачи. Молча отправить референс в чужое поле
+нельзя: kie.ai такую задачу примет, деньги спишет и картинку проигнорирует.
 
 ---
 

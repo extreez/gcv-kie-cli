@@ -15,7 +15,7 @@ import { EXIT, GcvError, usage, notSupported } from '../src/errors.mjs';
 import { initOutput, ok, fail, table, color, event } from '../src/output.mjs';
 import { COMMANDS, ALIASES, renderOverview, renderCommand } from '../src/help.mjs';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 
 // ── argument parsing ─────────────────────────────────────────────────────────
 
@@ -168,6 +168,9 @@ const commands = {
         modes: flags.modes ? String(flags.modes).split(',').map((s) => s.trim()) : [],
         price: { unit: flags['price-unit'] ?? null, credits: num(flags.credits, 'credits') ?? null },
         limits: {
+          // Which input field takes reference images. Without it --ref has
+          // nowhere to go and generate refuses rather than guessing image_urls.
+          refField: flags['ref-field'] ?? null,
           maxRefs: num(flags['max-refs'], 'max-refs') ?? null,
           maxPromptChars: num(flags['max-prompt-chars'], 'max-prompt-chars') ?? null,
           aspectRatios: flags['aspect-ratios'] ? String(flags['aspect-ratios']).split(',') : null,
@@ -259,7 +262,7 @@ const commands = {
           { title: 'TYPE', get: (m) => m.type ?? '—' },
           { title: 'CREDITS', get: (m) => m.price.credits ?? '?' },
           { title: 'USD', get: (m) => (m.price.usd != null ? `${m.price.usd}` : '?') },
-          { title: 'MAX REFS', get: (m) => m.limits.maxRefs ?? '—' },
+          { title: 'MAX REFS', get: (m) => refsCell(m.limits) },
           { title: '✓', get: (m) => (m.verified ? 'yes' : 'no') },
         ])
       );
@@ -361,7 +364,15 @@ const commands = {
     });
 
     return ok(r, { apiKeySource: source, balanceBefore: balance, output: outInfo }, (d) => {
-      if (d.dryRun) return color.yellow('dry-run: ') + JSON.stringify(d.estimate, null, 2);
+      if (d.dryRun) {
+        return (
+          color.yellow('dry-run: ') +
+          JSON.stringify(d.estimate, null, 2) +
+          // The one thing a dry run must not keep to itself: which field the
+          // references land in. Wrong field = paid generation without them.
+          (d.refField ? color.dim(`\nreferences → input.${d.refField}`) : '')
+        );
+      }
       const warn = d.warnings?.length ? d.warnings.map((w) => color.yellow(`! ${w}`)).join('\n') + '\n\n' : '';
       const reusedNote = d.reused
         ? color.yellow(
@@ -587,6 +598,7 @@ const commands = {
         `  ${String(s.withPrice).padStart(4)} with a price from the price list ${color.dim('(prices are always refreshed in full)')}\n` +
         `  ${String(s.specsFetched).padStart(4)} schemas fetched anew, ${s.specsReused} reused from cache ${color.dim('(TTL 30d)')}\n` +
         `  ${String(s.withoutPrice).padStart(4)} ${color.yellow('without a price')} — no estimate can be built for those\n` +
+        `  ${String(s.withRefField ?? 0).padStart(4)} accept reference images ${color.dim('(--ref goes into the field each model names)')}\n` +
         `  ${String(s.pricedBySlug).padStart(4)} price rows carried an exact slug ${color.dim('(matched without guessing)')}\n` +
         `  ${String(s.unmatchedPrices).padStart(4)} price rows not matched to any model\n` +
         (s.unmatchedNamed
@@ -597,6 +609,13 @@ const commands = {
           ? `  ${String(d.retired.length).padStart(4)} added earlier by catalog add, now covered by sync ${color.dim('— dropped')}\n`
           : '') +
         (d.rateApplied ? `\n  rate: 1 credit = ${d.rateApplied} ${color.dim(`(derived from ${d.rate.samples} rows, ${Math.round(d.rate.confidence * 100)}% agreement)`)}\n` : '') +
+        (d.imageInputMissing?.length
+          ? `\n${color.yellow('!')} ${d.imageInputMissing.length} model(s) are listed as taking an image on the input, ` +
+            `but their published schema has no field for one:\n` +
+            d.imageInputMissing.map((id) => `    ${id}`).join('\n') +
+            `\n  ${color.dim('--ref will be refused for those (code 11) instead of being sent nowhere. ' +
+              'If kie.ai documents them on another page: gcv-kie catalog add ' + d.imageInputMissing[0])}\n`
+          : '') +
         (d.shadowed?.length
           ? `\n${color.yellow('!')} kie.ai now publishes ${d.shadowed.length} of your hand-entered models, ` +
             `and your values still win:\n` +
@@ -632,7 +651,7 @@ const commands = {
         { title: 'TYPE', get: (m) => m.type ?? '—' },
         { title: 'PRICE', get: (m) => priceCell(m.price) },
         { title: 'USD', get: (m) => usdCell(m.price) },
-        { title: 'REFS', get: (m) => m.limits.maxRefs ?? '—' },
+        { title: 'REFS', get: (m) => refsCell(m.limits) },
       ]);
       const tail = d.total > shown.length ? color.dim(`\n\nShowing ${shown.length} of ${d.total}. More: --limit ${d.total}`) : '';
       // A switched-off model must never read as "gone from kie.ai".
@@ -730,7 +749,10 @@ const commands = {
     // Upscale and background removal are not generation: they stay out of picks.
     pool = pool.filter((m) => !isUtility(m.id));
     if (GEN_MODES.length) pool = pool.filter((m) => !m.modes?.length || m.modes.some((x) => GEN_MODES.includes(x)));
-    if (refs > 0) pool = pool.filter((m) => (m.limits.maxRefs ?? 0) >= refs);
+    // A model qualifies when it HAS a reference field and its declared ceiling
+    // is not lower than asked. An undeclared ceiling (maxRefs null with a field)
+    // is not a zero: dropping those models is how 15 of them went missing.
+    if (refs > 0) pool = pool.filter((m) => m.limits.refField && (m.limits.maxRefs == null || m.limits.maxRefs >= refs));
     if (budget != null) pool = pool.filter((m) => (m.price.creditsMax ?? m.price.credits) <= budget);
 
     if (!pool.length) {
@@ -758,7 +780,7 @@ const commands = {
         { title: 'MODEL', get: (m) => m.id },
         { title: 'PRICE', get: (m) => priceCell(m.price) },
         { title: 'USD', get: (m) => usdCell(m.price) },
-        { title: 'REFS', get: (m) => m.limits.maxRefs ?? '—' },
+        { title: 'REFS', get: (m) => refsCell(m.limits) },
         { title: 'WHY', get: (m) => m.why },
       ]) +
       `\n\n${color.dim('Chosen by price and limits from the catalog. Estimate: gcv-kie estimate --model <id> --count N')}`,
@@ -849,6 +871,16 @@ function priceCell(p) {
 function usdCell(p) {
   if (!p || p.usd == null) return '?';
   return p.basis === 'range' && p.usdMax !== p.usd ? `$${p.usd}–$${p.usdMax}` : `$${p.usd}`;
+}
+
+/**
+ * References column. Three different answers, and the table used to print the
+ * same "—" for two of them: "takes none", "takes them, limit undeclared" (1+)
+ * and an exact ceiling.
+ */
+function refsCell(limits) {
+  if (!limits?.refField) return '—';
+  return limits.maxRefs == null ? '1+' : String(limits.maxRefs);
 }
 
 function staleHeader(s) {

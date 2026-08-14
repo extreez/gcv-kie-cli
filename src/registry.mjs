@@ -213,6 +213,238 @@ const UTILITY = /upscale|remove-background|background-removal|separate|isolation
 
 export const isUtility = (id) => UTILITY.test(String(id ?? ''));
 
+// ── Reference field ──────────────────────────────────────────────────────────
+
+/**
+ * kie.ai has no single name for "the input image". Measured across the live
+ * catalog (135 models): `image_url` 30 models, `image_urls` 18,
+ * `reference_image_urls` 8, `first_frame_url` 6, `image_input` 2, `image` 2,
+ * plus a handful of one-off spellings. A fixed list of two names left 15 models
+ * looking like they take no references at all.
+ *
+ * The order below is the order `--ref` prefers, and it is deliberate:
+ * `reference_image_urls` beats `first_frame_url` on bytedance/seedance-2,
+ * because a reference is what the user handed us — the opening frame of a video
+ * is a different role that happens to also take an image.
+ *
+ * Absent on purpose: `mask_url`, `last_frame_url`, `end_image_url`,
+ * `tail_image_url`. They carry images too, but a reference silently landing in a
+ * mask is the very bug this list exists to prevent.
+ */
+const REF_FIELD_PRIORITY = [
+  'image_urls',
+  'image_url',
+  'input_urls',
+  'reference_image_urls',
+  'reference_images',
+  'reference_image',
+  'image_references',
+  'images',
+  'image_input',
+  'image',
+  'first_frame_image_url',
+  'first_frame_url',
+];
+
+/**
+ * Roles that carry an image without ever being a reference: the mask to paint
+ * through, the frame to end on. Matched on the name, because that is the only
+ * place the role is stated.
+ */
+const NOT_A_REF =
+  /mask|(^|_)(last|end|tail)(_|$)|(^|_)(size|resolution|count|format|quality|strength|weight|scale|fidelity|mode|type|style|ratio|source|orientation)(_|$)|^(num|max|min)_/;
+
+/**
+ * What kind of file a field takes, read off the sentence kie.ai appends to every
+ * file-URL field:
+ *
+ *   "(File URL after upload, not file content; Accepted types: image/jpeg, image/png)"
+ *
+ * This is the closest thing to a machine-readable answer the docs give, and it
+ * beats the field name: wan/2-6-video-to-video documents `video_urls` as "The
+ * URL of the image used to generate video" — the prose says image, the accepted
+ * types say video/mp4, and the types are right.
+ *
+ * @returns {'image'|'video'|'audio'|null} null when the field declares no types
+ */
+function mediaKind(def) {
+  const m = String(def.description ?? '').match(/accepted types:\s*([^)]*)/i);
+  if (!m) return null;
+  const types = m[1].toLowerCase();
+  if (/image\//.test(types)) return 'image';
+  if (/video\//.test(types)) return 'video';
+  if (/audio\//.test(types)) return 'audio';
+  return null;
+}
+
+/** A URL-shaped field: a string, or a list of them, with no closed set of values. */
+function isUrlField(def) {
+  if (def.type !== 'string' && def.type !== 'array') return false;
+  return !Array.isArray(def.enum);
+}
+
+/**
+ * A field the priority list does not know still counts when the DATA says it
+ * carries an input image. Three signals, in order of how much they can be
+ * trusted:
+ *
+ *   1. declared accepted types — image/* yes, video/* and audio/* never;
+ *   2. the name mentions an image (image_input, reference_image);
+ *   3. the description mentions one and the field is a URL (input_urls, which
+ *      names nothing at all — 9 models, every one of them image-to-image).
+ *
+ * Signal 1 is also a veto: a field that declares video or audio is not an image
+ * field whatever its name or prose says.
+ */
+function looksLikeRef(name, def) {
+  if (!isUrlField(def)) return false;
+  if (NOT_A_REF.test(name)) return false;
+
+  const kind = mediaKind(def);
+  if (kind === 'video' || kind === 'audio') return false;
+  if (kind === 'image') return true;
+
+  if (/image|photo/.test(name)) return true;
+  return /\b(image|photo)s?\b/i.test(String(def.description ?? '')) && /(^|_)urls?$/.test(name);
+}
+
+/**
+ * Every file the model takes on its input, with the kind of each. Used to
+ * explain a refusal: a model that wants a video should say so, not just "no
+ * references here".
+ *
+ * @returns {{name: string, kind: 'image'|'video'|'audio'|null}[]}
+ */
+export function detectInputFileFields(props) {
+  const out = [];
+  for (const [raw, def] of Object.entries(props ?? {})) {
+    if (!def || typeof def !== 'object' || !isUrlField(def)) continue;
+    const name = raw.trim();
+    const kind = mediaKind(def);
+    if (kind || /(^|_)urls?$/.test(name.toLowerCase())) out.push({ name, kind });
+  }
+  return out;
+}
+
+/**
+ * The one place in this module that decides where a model's input images go.
+ * `parseModelPage`, `inferModes`, the catalog and `generate` all ask it, so they
+ * cannot disagree — and they used to: the catalog said "no references" for a
+ * model whose schema plainly had a field for them.
+ *
+ * @param {object} props `inputSchema` properties (raw from the docs, or the
+ *   normalised copy stored in the catalog — both carry the same names)
+ * @returns {{name: string, def: object}|null}
+ */
+function findRefField(props) {
+  if (!props || typeof props !== 'object') return null;
+
+  // A few docs pages carry a trailing space in a property name ("image_urls ").
+  // Matching on the trimmed name keeps those models usable, and the trimmed name
+  // is what gets reported: whitespace around a JSON key is noise in the docs
+  // source, not part of kie's request format.
+  // The key is matched case-insensitively but reported exactly as the docs spell
+  // it: the case of a field name IS part of the request format, unlike the space.
+  const byName = new Map();
+  for (const [raw, def] of Object.entries(props)) {
+    if (!def || typeof def !== 'object') continue;
+    const key = raw.trim().toLowerCase();
+    if (!byName.has(key)) byName.set(key, { name: raw.trim(), def });
+  }
+
+  for (const key of REF_FIELD_PRIORITY) {
+    const hit = byName.get(key);
+    // Even a known name is vetoed by declared types: a field that accepts
+    // video/mp4 is not where a reference image goes, whatever it is called.
+    if (hit && isUrlField(hit.def) && !['video', 'audio'].includes(mediaKind(hit.def))) return hit;
+  }
+  for (const [key, hit] of byName) {
+    if (looksLikeRef(key, hit.def)) return hit;
+  }
+  return null;
+}
+
+/** @returns {string|null} the input-image field, null when the model takes none. */
+export function detectRefField(props) {
+  return findRefField(props)?.name ?? null;
+}
+
+/**
+ * `refField` and `maxRefs` answer two different questions and must not be
+ * conflated. `refField` says WHETHER the model takes references (and where they
+ * go); `maxRefs` says HOW MANY at most.
+ *
+ * `maxRefs: null` alongside a `refField` means "takes them, the limit is not
+ * declared" — an array field with no `maxItems`. That is a different fact from
+ * `refField: null`, which means the model takes none, and the old code returned
+ * null for both. Digging a number out of the prose ("supports up to 2 images")
+ * is not on the table: a guessed limit is how a request gets rejected after the
+ * money is gone.
+ *
+ * @returns {{refField: string|null, maxRefs: number|null}}
+ */
+export function refLimits(props) {
+  const found = findRefField(props);
+  if (!found) return { refField: null, maxRefs: null };
+  const max = Number(found.def.maxItems);
+  return {
+    refField: found.name,
+    maxRefs: Number.isFinite(max) && max > 0 ? max : found.def.type === 'array' ? null : 1,
+  };
+}
+
+/**
+ * Where a catalog model wants its references. The catalog is asked first — that
+ * is what `sync` recorded — and an entry written before the field existed falls
+ * back to its stored schema, so `generate` keeps working without a re-sync.
+ *
+ * @returns {string|null}
+ */
+export function modelRefField(model) {
+  return model?.limits?.refField ?? detectRefField(model?.inputSchema);
+}
+
+/**
+ * The schema definition of that field, matched the same forgiving way (see
+ * findRefField on trailing spaces). `generate` needs it to tell an array field
+ * from a single-URL one.
+ */
+export function refFieldDef(model) {
+  const field = modelRefField(model);
+  if (!field) return null;
+  const want = field.toLowerCase();
+  for (const [raw, def] of Object.entries(model?.inputSchema ?? {})) {
+    if (raw.trim().toLowerCase() === want && def && typeof def === 'object') return def;
+  }
+  return null;
+}
+
+/**
+ * Input images already present in `--input`, counted in the model's OWN field.
+ * Counting only `image_urls` understated the input surcharge for every model
+ * that names the field differently — and the surcharge is money.
+ *
+ * @returns {number}
+ */
+export function countInputRefs(model, input) {
+  const field = modelRefField(model);
+  if (!field || !input) return 0;
+  const value = input[field] ?? input[`${field} `];
+  if (Array.isArray(value)) return value.length;
+  return value ? 1 : 0;
+}
+
+/**
+ * Bumped whenever parseModelPage starts extracting something it did not extract
+ * before. The schema cache (30-day TTL, see fetchModelSpecs) is only valid for
+ * the parser that filled it: without this, a model parsed by the old parser
+ * would keep its old `modes` and no `refField` for a month after an upgrade —
+ * a cached wrong answer, which is the expensive kind.
+ *
+ * 2 — reference field detected by name AND shape, reported as limits.refField.
+ */
+export const SPEC_PARSER = 2;
+
 /** Extracts everything the catalog needs from a page's OpenAPI block. */
 export function parseModelPage(markdown, page) {
   const yaml = extractYamlBlock(markdown);
@@ -247,7 +479,7 @@ export function parseModelPage(markdown, page) {
     };
   }
 
-  const refField = props.image_urls ?? props.image_url ?? props.reference_images ?? props.images;
+  const { refField, maxRefs } = refLimits(props);
   const durField = props.duration ?? props.duration_sec ?? props.video_length;
 
   const durEnum = Array.isArray(durField?.enum) ? durField.enum.map(Number).filter(Number.isFinite) : null;
@@ -260,7 +492,10 @@ export function parseModelPage(markdown, page) {
     inputSchema: Object.keys(inputSchema).length ? inputSchema : null,
     required: Array.isArray(input.required) ? input.required : null,
     limits: {
-      maxRefs: refField?.maxItems ?? (refField && refField.type !== 'array' ? 1 : null),
+      // Whether the model takes references, and where they go. maxRefs alone
+      // cannot answer that — see refLimits().
+      refField,
+      maxRefs,
       maxPromptChars: props.prompt?.maxLength ?? null,
       aspectRatios: props.aspect_ratio?.enum ?? props.image_size?.enum ?? null,
       maxDurationSec: durField?.maximum ?? (durEnum?.length ? Math.max(...durEnum) : null),
@@ -269,6 +504,7 @@ export function parseModelPage(markdown, page) {
     notes: page.description || null,
     source: page.url.replace(/\.md$/, ''),
     title: page.title,
+    specParser: SPEC_PARSER,
   };
 }
 
@@ -281,10 +517,25 @@ function inferModes(slug, page, props) {
   if (/image-to-video|i2v/.test(hay)) modes.add('image-to-video');
   if (/text-to-music|music|suno/.test(hay)) modes.add('text-to-music');
   if (!modes.size) {
-    const hasRefs = !!(props.image_urls || props.image_url || props.images);
+    // The name says nothing about the mode, so the schema answers instead. Same
+    // detection as the catalog uses, so a model that accepts images is never
+    // listed as text-only: nano-banana-pro (image_input) used to be.
+    //
+    // Both modes when the schema has both a prompt and a reference field — that
+    // is not a hedge, it is what the model does: nano-banana-pro generates from
+    // a prompt AND edits from images. Picking one would hide it from half the
+    // listings.
+    const hasRefs = !!detectRefField(props);
+    const hasPrompt = !!props.prompt;
     const t = guessType(page, slug);
-    if (t === 'image') modes.add(hasRefs ? 'image-to-image' : 'text-to-image');
-    if (t === 'video') modes.add(hasRefs ? 'image-to-video' : 'text-to-video');
+    if (t === 'image') {
+      if (hasPrompt || !hasRefs) modes.add('text-to-image');
+      if (hasRefs) modes.add('image-to-image');
+    }
+    if (t === 'video') {
+      if (hasPrompt || !hasRefs) modes.add('text-to-video');
+      if (hasRefs) modes.add('image-to-video');
+    }
   }
   return [...modes];
 }
@@ -348,13 +599,16 @@ export function specCacheFromModels(models) {
   const cache = new Map();
   for (const m of models) {
     if (!m.source || !m.inputSchema) continue; // nothing to cache without a schema
+    // A spec left by an older parser is not reused: it was read with narrower
+    // rules, so its modes and limits may be wrong in ways only a re-read fixes.
+    if (m.specParser !== SPEC_PARSER) continue;
     cache.set(`${m.source}.md`, {
       fetchedAt: m.specFetchedAt ?? m.fetchedAt,
       spec: {
         slug: m.id, type: m.type, modes: m.modes ?? [], endpoint: m.endpoint,
         inputSchema: m.inputSchema, required: m.required, limits: m.limits,
         notes: m.notes, source: m.source, title: m.title,
-        specFetchedAt: m.specFetchedAt ?? m.fetchedAt,
+        specParser: m.specParser, specFetchedAt: m.specFetchedAt ?? m.fetchedAt,
       },
     });
   }
@@ -587,7 +841,12 @@ export function resolvePrice(model, input = {}, refs = []) {
   const missingFields = [];
 
   if (outputs.some((v) => extractVideoPresence(v.variant) != null)) {
-    const hasVideoInput = refs.length > 0 || !!(input?.first_frame_url || input?.reference_image_urls?.length || input?.video_url);
+    // "Something on the input" — references passed as --ref, images already in
+    // the model's own field, or a video. The field name comes from the schema
+    // (see modelRefField): naming a couple of them here by hand is what made
+    // this module disagree with itself about what a reference field is.
+    const hasVideoInput =
+      refs.length > 0 || countInputRefs(model, input) > 0 || !!(input?.first_frame_url || input?.video_url);
     const filtered = candidates.filter((v) => extractVideoPresence(v.variant) == null || extractVideoPresence(v.variant) === hasVideoInput);
     if (filtered.length) {
       candidates = filtered;
@@ -693,6 +952,7 @@ export async function buildCatalog({ timeoutMs = 30_000, onProgress, previousMod
       verified: true,
       fetchedAt: pricing.fetchedAt,       // PRICE freshness — refreshed on every sync
       specFetchedAt: s.specFetchedAt,     // SCHEMA freshness — its own, far rarer
+      specParser: s.specParser ?? SPEC_PARSER, // which parser read that schema
     });
   }
 
@@ -732,6 +992,16 @@ export async function buildCatalog({ timeoutMs = 30_000, onProgress, previousMod
 
   const models = [...byslug.values()];
   const withPrice = models.filter((m) => m.price.credits != null).length;
+
+  // A model whose mode says it takes an image, with no field to put one in, is a
+  // contradiction — either kie.ai publishes a schema that does not match the
+  // model, or this parser learned a field name it does not know yet. Either way
+  // it must be SAID, not swallowed: the whole class of bug this catalog had was
+  // "the model takes references, the catalog quietly says it does not".
+  const imageInputMissing = models
+    .filter((m) => (m.modes ?? []).some((x) => x === 'image-to-image' || x === 'image-to-video'))
+    .filter((m) => !m.limits?.refField)
+    .map((m) => m.id);
   // Split the leftovers: rows naming a slug we have no page for are actionable,
   // rows carrying only a shop-window name are not.
   const unmatchedNamed = [...new Set(unmatched.filter((u) => u.slug).map((u) => u.slug))];
@@ -751,12 +1021,16 @@ export async function buildCatalog({ timeoutMs = 30_000, onProgress, previousMod
       models: models.length,
       withPrice,
       withoutPrice: models.length - withPrice,
+      withRefField: models.filter((m) => m.limits?.refField).length,
+      imageInputMissing: imageInputMissing.length,
       unmatchedPrices: unmatched.length,
       unmatchedNamed: unmatchedNamed.length,
       pricedBySlug: pricing.rows.filter((r) => r.slug).length,
     },
     unmatched,
     unmatchedNamed,
+    // Models that claim an image on the input and have nowhere to put one.
+    imageInputMissing,
     failed,
     fetchedAt: pricing.fetchedAt,
   };

@@ -134,9 +134,9 @@ export function resolveApiKey(explicitKey, cwd = process.cwd()) {
   const fromConfig = getConfigValue(`providers.${SERVICE}.apiKey`);
   if (fromConfig) return { key: fromConfig, source: `config:${CONFIG_PATH}` };
 
-  // Аргумент MCP-сервера — последний в цепочке: ключ, заданный один раз через
-  // CLI, должен работать везде, а аргумент остаётся аварийным вариантом для
-  // окружений, где своего конфига нет.
+  // The MCP server argument comes last on purpose: a key set once through the
+  // CLI must work everywhere, and the argument stays the emergency option for
+  // environments that have no config of their own.
   if (mcpApiKey) return { key: mcpApiKey, source: 'mcp:--api-key' };
 
   return { key: null, source: 'none' };
