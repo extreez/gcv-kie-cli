@@ -176,11 +176,15 @@ export const COMMANDS = {
   estimate: {
     group: 'Generation',
     summary: 'What this will cost. Spends no money',
-    usage: 'gcv-kie estimate --model MODEL [--count N] [--input JSON] [--ref FILE]... [--video FILE] [--audio FILE]',
+    usage:
+      'gcv-kie estimate --model MODEL [--count N] [--input JSON] [--ref FILE]...\n' +
+      '                 [--video FILE] [--audio FILE] [--file FIELD=FILE]...',
     details:
       'When the price depends on parameters (resolution, video/audio on the input),\n' +
-      'the CLI tries to resolve it to an exact number from --input/--ref/--video/--audio\n' +
-      '— exactly as they will be passed to generate. On success you get an [exact]\n' +
+      'the CLI tries to resolve it to an exact number from --input/--ref/--video/--audio/--file\n' +
+      '— exactly as they will be passed to generate. A --file is priced as whatever\n' +
+      'kind its field takes: an image joins the reference count, a clip switches the\n' +
+      'price to the "with video on the input" variant. On success you get an [exact]\n' +
       'marker and priceBasis: "exact". When it fails because a value is missing,\n' +
       'the hint names the specific parameter (missingFields). When it cannot be\n' +
       'resolved at all you get an honest range, and safety limits use the upper bound.',
@@ -196,7 +200,8 @@ export const COMMANDS = {
     summary: 'SPENDS MONEY. Create a generation and collect the result',
     usage:
       'gcv-kie generate --model MODEL --prompt TEXT [--ref FILE]... [--video FILE]... [--audio FILE]...\n' +
-      '                 [--count N] [--out DIR] [--no-download] [--wait] [--max-cost CREDITS] [--input JSON]',
+      '                 [--file FIELD=FILE]... [--count N] [--out DIR] [--no-download] [--wait]\n' +
+      '                 [--max-cost CREDITS] [--input JSON]',
     details:
       'Money is charged when the task is created, not when the result arrives:\n' +
       'a failed generation is money already spent.\n\n' +
@@ -212,21 +217,29 @@ export const COMMANDS = {
       '  ~/.gcv/output             the default when nothing is set, created automatically\n' +
       '  --no-download             skip the download for this call\n' +
       '  gcv-kie config set download.enabled false   never download until you turn it back on\n\n' +
-      'Local paths in --ref, --video and --audio are uploaded automatically; the\n' +
-      'link lives 3 days.\n\n' +
+      'Local paths in --ref, --video, --audio and --file are uploaded automatically;\n' +
+      'the link lives 3 days.\n\n' +
       'Every file goes into the input field the model itself documents:\n' +
       '  --ref     a reference image → limits.refField (image_urls for one model,\n' +
       '            image_input, reference_image_urls or first_frame_url for the next)\n' +
       '  --video   a source clip → the video entry of limits.inputFiles\n' +
-      '            (video_url, video_urls — 9 models take one)\n' +
+      '            (video_url, video_urls, first_clip_url — the name varies)\n' +
       '  --audio   a track to lip-sync or drive an avatar → the audio entry\n' +
-      '            (audio_url, driving_audio_url — 9 models take one)\n\n' +
-      'A model with no field of that kind is refused with code 11 before any money\n' +
-      'is spent, instead of being sent a file it would silently ignore — kie.ai\n' +
-      'accepts an unknown field, charges for the task and generates without it.\n' +
+      '            (audio_url, driving_audio_url)\n' +
+      '  --file    any other input the model declares, named outright:\n' +
+      '            --file last_frame_url=./end.png\n\n' +
+      'The first three cover the MAIN input of each kind. A model may have more, and\n' +
+      '15 models in the catalog do: a frame to end on (last_frame_url, end_image_url,\n' +
+      'tail_image_url), a mask to paint through (mask_url), a character reference\n' +
+      'beside the picture being edited (reference_image_urls). Those have no flag of\n' +
+      'their own — you name the field, because only the model knows what it calls it.\n' +
+      'The full list is in limits.inputFiles: gcv-kie catalog show <model> --json.\n\n' +
+      'A model with no such field is refused with code 11 before any money is spent,\n' +
+      'instead of being sent a file it would silently ignore — kie.ai accepts an\n' +
+      'unknown field, charges for the task and generates without it.\n' +
       '--dry-run prints every field the files would go into.\n\n' +
-      'The flags are separate on purpose: the kind is stated, not guessed from the\n' +
-      'extension, so the refusal can say WHICH kind the model does not take.',
+      '--ref/--video/--audio are separate flags on purpose: the kind is stated, not\n' +
+      'guessed from the extension, so the refusal can say WHICH kind is not taken.',
     examples: [
       ['gcv-kie generate --model google/nano-banana --prompt "ginger cat in a spacesuit" --wait --max-cost 20', 'downloads into the default folder'],
       ['gcv-kie generate --model google/nano-banana --prompt "..." --out ./out --wait --max-cost 20', 'download into a specific folder'],
@@ -235,6 +248,9 @@ export const COMMANDS = {
       ['gcv-kie generate --model topaz/video-upscale --video ./clip.mp4 --wait', 'a clip on the input, uploaded automatically'],
       ['gcv-kie generate --model volcengine/video-to-video-lip-sync --video ./clip.mp4 --audio ./voice.mp3 --wait', 'video and audio at once'],
       ['gcv-kie generate --model kling/ai-avatar-pro --ref ./face.png --audio ./voice.mp3 --wait', 'an avatar: image plus a track'],
+      ['gcv-kie generate --model bytedance/seedance-2-5 --prompt "..." --ref ./start.png --file last_frame_url=./end.png --wait', 'first frame → last frame'],
+      ['gcv-kie generate --model ideogram/v3-edit --prompt "..." --ref ./photo.png --file mask_url=./mask.png --wait', 'edit through a mask'],
+      ['gcv-kie generate --model wan/2-7-image-to-video --prompt "..." --file first_clip_url=./clip.mp4 --dry-run', 'continue a clip, checked for free'],
       ['gcv-kie generate --model bytedance/seedance-2-5 --prompt "drone over a forest" --input \'{"duration":5,"resolution":"720p"}\' --wait', 'video with parameters'],
       ['gcv-kie generate --model google/veo3-1 --prompt "..." --count 4 --dry-run', 'check the plan for free'],
     ],

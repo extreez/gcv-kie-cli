@@ -132,7 +132,7 @@ gcv-kie catalog disable kling/v2-1-master-text-to-video
 
 | Команда | Назначение |
 |---|---|
-| `gcv-kie estimate --model M [--count N] [--input JSON] [--ref F]... [--video F] [--audio F]` | Смета. Денег не тратит |
+| `gcv-kie estimate --model M [--count N] [--input JSON] [--ref F]... [--video F] [--audio F] [--file FIELD=F]...` | Смета. Денег не тратит |
 | `gcv-kie generate --model M --prompt T [...]` | **Единственная платная команда** |
 | `gcv-kie status TASK_ID` | Состояние задачи |
 | `gcv-kie wait TASK_ID [--poll S] [--wait-timeout S]` | Дождаться завершения |
@@ -180,6 +180,7 @@ gcv-kie catalog disable kling/v2-1-master-text-to-video
 | `--ref URL\|PATH` | Референсная картинка, повторяемый. Локальные пути заливаются автоматически. Ссылка кладётся в поле, которое объявляет сама модель (`limits.refField`) — см. ниже |
 | `--video URL\|PATH` | Видео на входе. То же поведение, поле берётся из `limits.inputFiles` |
 | `--audio URL\|PATH` | Аудио на входе: липсинк, аватары |
+| `--file FIELD=URL\|PATH` | Файл в конкретное поле модели, повторяемый. Три флага выше покрывают главный вход каждого вида; всё остальное из `limits.inputFiles` (конечный кадр, маска, второй референс) адресуется по имени |
 | `--count N` | Количество генераций |
 | `--out DIR` | Куда скачивать |
 | `--no-download` | Не скачивать на этот вызов |
@@ -221,33 +222,76 @@ gcv-kie generate --model nano-banana-pro --prompt "..." --ref ./cat.png --dry-ru
 Отказ происходит **до** создания задачи. Молча отправить референс в чужое поле
 нельзя: kie.ai такую задачу примет, деньги спишет и картинку проигнорирует.
 
-### Видео и аудио на входе
+### Все файловые входы: `limits.inputFiles`
 
-То же самое для файлов, которые не картинки. Из 135 моделей 9 принимают видео
-(`video_url`, `video_urls`) и 9 — аудио (`audio_url`, `driving_audio_url`).
+`refField` отвечает на вопрос «куда положить референс». Он не отвечает на
+вопрос «что вообще эта модель принимает»: у 15 моделей из 135 картиночных
+входов **несколько** — конечный кадр перехода, маска, референс персонажа рядом
+с правимой картинкой, — и одного имени на это не хватает.
+
+`limits.inputFiles` — полный список, включая картинки. `refField` при этом не
+превратился во второй ответ: он **указывает** на запись из этого списка, ту, у
+которой `role: "primary"`.
+
+```bash
+gcv-kie catalog show bytedance/seedance-2-5 --json
+```
+
+```jsonc
+"limits": {
+  "refField": "reference_image_urls",
+  "maxRefs": 4,
+  "inputFiles": [
+    { "name": "first_frame_url",      "kind": "image", "maxItems": 1, "role": "start-frame" },
+    { "name": "last_frame_url",       "kind": "image", "maxItems": 1, "role": "end-frame" },
+    { "name": "reference_image_urls", "kind": "image", "maxItems": 4, "role": "primary" }
+  ]
+}
+```
+
+| Поле записи | Значит |
+|---|---|
+| `kind` | `image`, `video`, `audio` — что туда кладут |
+| `maxItems` | число, `null` («несколько, лимит не объявлен») или `1` для одиночного URL |
+| `role` | `primary` (туда идёт `--ref`), `mask`, `end-frame`, `start-frame`, `reference` или `null` — роль не распознана, показывайте поле под его именем |
+
+Главный вход каждого вида берут флаги, остальное адресуется по имени:
+
+```bash
+gcv-kie generate --model bytedance/seedance-2-5 \
+  --prompt "..." \
+  --ref ./start.png \
+  --file last_frame_url=./end.png \
+  --dry-run
+# references → input.reference_image_urls
+# --file → input.last_frame_url (end-frame)
+```
+
+Поля, которого у модели нет, `--file` не создаёт: отказ с кодом 11 **до**
+создания задачи, и в тексте отказа перечислено, что модель принимает на самом
+деле. Причина та же, что и с референсами: kie.ai принимает лишнее поле, деньги
+списывает и файл игнорирует.
+
+#### Видео и аудио
+
+Из 135 моделей 10 принимают видео (`video_url`, `video_urls`, `first_clip_url`)
+и 9 — аудио (`audio_url`, `driving_audio_url`).
 `volcengine/video-to-video-lip-sync` принимает и то, и другое разом.
 
 ```bash
 gcv-kie catalog show topaz/video-upscale --json
-# limits.inputFiles: [{ "name": "video_url", "kind": "video", "maxItems": 1 }]
+# limits.inputFiles: [{ "name": "video_url", "kind": "video", "maxItems": 1, "role": null }]
 
 gcv-kie generate --model topaz/video-upscale --video ./clip.mp4 --dry-run
 # video → input.video_url
 ```
 
 `modes` на вопрос «принимает ли модель видео» не отвечает, и это не придирка:
-из девяти моделей с видео-входом пять числятся `text-to-video`, две
-`image-to-video` и две — `image-to-image`. Признак «редактирование видео» —
-непустой видео-вход в `limits.inputFiles`, а не режим.
-
-| `limits.inputFiles` | Значит |
-|---|---|
-| `[{"name":"video_url","kind":"video","maxItems":1}]` | принимает одно видео, `--video` уйдёт в `video_url` |
-| `[{"name":"video_urls","kind":"video","maxItems":null}]` | принимает несколько, лимит не объявлен |
-| `[]` | не принимает ничего, кроме (возможно) референсов: `--video` и `--audio` отклоняются с кодом 11 |
-
-Картинок в этом списке нет намеренно: где лежат они, отвечает `refField` — один
-ответ в одном месте.
+из десяти моделей с видео-входом пять числятся `text-to-video`, три
+`image-to-video` и две — `image-to-image`. Больше того, деления «создание /
+редактирование» по режиму не существует: `wan/2-7-image-to-video` — модель
+создания, и она же принимает ролик для продолжения, в `first_clip_url`.
+Признак «принимает видео» — запись с `kind: "video"`, а не режим.
 
 ---
 

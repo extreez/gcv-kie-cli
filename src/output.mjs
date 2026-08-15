@@ -3,7 +3,7 @@
  * stdout — exactly one JSON envelope (with --json). stderr — progress and diagnostics.
  */
 
-import { CONTRACT, SERVICE } from './config.mjs';
+import { CONTRACT, SERVICE, VERSION } from './config.mjs';
 import { EXIT, GcvError } from './errors.mjs';
 
 let state = { json: false, quiet: false, verbose: false, color: true, command: '?', started: Date.now() };
@@ -63,7 +63,7 @@ export function debug(msg) {
 function meta(extra = {}) {
   return {
     durationMs: Date.now() - state.started,
-    cliVersion: '0.1.0',
+    cliVersion: VERSION,
     ...extra,
   };
 }

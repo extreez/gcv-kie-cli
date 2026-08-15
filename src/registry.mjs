@@ -316,38 +316,62 @@ const URL_NAME = /(^|_)urls?$/i;
  * to upload an mp3 into them.
  */
 const KIND_BY_NAME = [
-  [/(^|_)videos?(_|$)/i, 'video'],
-  [/(^|_)audios?(_|$)/i, 'audio'],
+  [/(^|_)(clips?|videos?|footage)(_|$)/i, 'video'],
+  [/(^|_)(audios?|voice|speech|music)(_|$)/i, 'audio'],
 ];
+
+/** The same kinds spelled out in prose, used only to confirm what the name says. */
+const KIND_IN_PROSE = {
+  video: /\b(video|videos|clip|clips|footage)\b/i,
+  audio: /\b(audio|voice|speech|music|sound|soundtrack)\b/i,
+};
+
+/**
+ * The kind two independent signals agree on: the field NAME says which one, and
+ * the DESCRIPTION has to say the same word back. Neither is trusted alone, and
+ * both halves of that rule were measured against the live catalog:
+ *
+ *   - name alone would still miss nothing today, but it is the signal that costs
+ *     a paid generation when it is wrong — an offered slot kie.ai then ignores;
+ *   - prose alone is wrong right now, twice: grok-imagine/image-to-video's
+ *     `image_urls` ("…as a reference for video generation") and
+ *     bytedance/seedance-1.5-pro's `input_urls` ("…for image-to-video
+ *     generation") are reference images that both mention video.
+ *
+ * Together they add exactly one field the old name-only rule could not see —
+ * `first_clip_url` on wan/2-7-image-to-video, "First clip video URL, used for
+ * video continuation" — and change nothing else in the catalog.
+ */
+function mediaKindByName(name, def) {
+  if (!URL_NAME.test(name)) return null;
+  const named = KIND_BY_NAME.find(([re]) => re.test(name))?.[1];
+  if (!named) return null;
+  return KIND_IN_PROSE[named].test(String(def.description ?? '')) ? named : null;
+}
 
 /**
  * What kind of file a field takes, in order of how much the signal can be
- * trusted — the same ladder looksLikeRef climbs for images, and for the same
- * reason: the declaration when there is one, the name when there is not.
+ * trusted — the same ladder looksLikeImage climbs, and for the same reason: the
+ * declaration when there is one, the name and the prose when there is not.
  *
- *   1. declared types (mediaKind) — 61 of the catalog's file fields;
- *   2. the name, on a _url/_urls field — the other 8 media inputs, among them
- *      volcengine's `video_url` ("Supported formats: MOV, MP4" — extensions,
- *      no MIME) and wan/2-7-image-to-video's `driving_audio_url` (described in
- *      full as "Driving audio URL.").
+ *   1. declared types (mediaKind) — 61 of the catalog's file fields, and a veto:
+ *      a field that declares image/* is not a video input whatever it is named;
+ *   2. name and description agreeing on video or audio (see mediaKindByName);
+ *   3. an image, by the same three signals 0.3.0 gave references.
  *
- * Rung 2 exists because rung 1 alone answers "does this model take a video?"
- * for 5 of the 9 models that do. The four it misses are lip-sync and video-edit
- * models — the entire reason the question is being asked.
+ * Rung 1 alone answers "does this model take a video?" for 5 of the 9 models
+ * that do. The four it misses are lip-sync and video-edit models — the entire
+ * reason the question is being asked.
  *
- * There is deliberately no third rung on the prose: `first_clip_url`
- * (wan/2-7-image-to-video) says "First clip video URL" and is a continuation
- * frame source, not the model's video input. A guess there costs the same as it
- * did for references — a paid generation that ignored the file.
- *
- * @returns {'image'|'video'|'audio'|null}
+ * @returns {'image'|'video'|'audio'|null} null for a URL field nothing could
+ *   classify — a question, not an answer, and one this module refuses to guess at
  */
 function inputFileKind(name, def) {
   const declared = mediaKind(def);
   if (declared) return declared;
-  if (!URL_NAME.test(name)) return null;
-  for (const [re, kind] of KIND_BY_NAME) if (re.test(name)) return kind;
-  return null;
+  const media = mediaKindByName(name, def);
+  if (media) return media;
+  return looksLikeImage(name, def) ? 'image' : null;
 }
 
 /**
@@ -363,9 +387,8 @@ function itemCeiling(def) {
 }
 
 /**
- * A field the priority list does not know still counts when the DATA says it
- * carries an input image. Three signals, in order of how much they can be
- * trusted:
+ * A field carries an input image. Three signals, in order of how much they can
+ * be trusted:
  *
  *   1. declared accepted types — image/* yes, video/* and audio/* never;
  *   2. the name mentions an image (image_input, reference_image);
@@ -375,55 +398,108 @@ function itemCeiling(def) {
  * Signal 1 is also a veto: a field that declares video or audio is not an image
  * field whatever its name or prose says.
  */
-function looksLikeRef(name, def) {
-  if (!isUrlField(def)) return false;
-  if (NOT_A_REF.test(name)) return false;
-
+function looksLikeImage(name, def) {
   const kind = mediaKind(def);
-  if (kind === 'video' || kind === 'audio') return false;
-  if (kind === 'image') return true;
-
+  if (kind) return kind === 'image';
   if (/image|photo/.test(name)) return true;
   return /\b(image|photo)s?\b/i.test(String(def.description ?? '')) && /(^|_)urls?$/.test(name);
 }
 
 /**
+ * An image field that may receive `--ref`. Same three signals, minus the roles
+ * that carry an image without ever being a reference — a mask to paint through,
+ * a frame to end on. Those are still input images (and still listed in
+ * inputFiles); they are just not where an unqualified reference goes.
+ */
+function looksLikeRef(name, def) {
+  if (!isUrlField(def)) return false;
+  if (NOT_A_REF.test(name)) return false;
+  return looksLikeImage(name, def);
+}
+
+/**
+ * What a file field is FOR, when the name states it plainly. Optional by design:
+ * an unrecognised role is `null` and the consumer shows the field under its own
+ * name. Inventing a role would be a guess about semantics; the fact that the
+ * input exists at all is what the caller could not get anywhere else.
+ *
+ * `primary` is not in this table — it is not read off the name. It marks the one
+ * entry `refField` points at, and is stamped in inputFiles() so the pointer and
+ * the list cannot drift apart.
+ */
+const FILE_ROLES = [
+  [/mask/i, 'mask'],
+  [/(^|_)(last|end|tail)(_|$)/i, 'end-frame'],
+  [/(^|_)(first|start|begin)(_|$)/i, 'start-frame'],
+  [/reference/i, 'reference'],
+];
+
+const fileRole = (name) => FILE_ROLES.find(([re]) => re.test(name))?.[1] ?? null;
+
+/**
  * Every file the model takes on its input, with the kind and the ceiling of
- * each. Used to explain a refusal ("it does take video_url (video)") and, since
- * 0.4.0, to fill limits.inputFiles in the catalog.
+ * each. Used to explain a refusal ("it does take video_url (video)") and to
+ * build limits.inputFiles.
+ *
+ * Names are reported trimmed, and a name that collides with an earlier one once
+ * trimmed is dropped: happyhorse/image-to-video's page carries `image_urls` and
+ * `image_urls ` as two keys, and listing both would offer the caller a second,
+ * phantom slot for the same field. Whitespace around a JSON key is noise in the
+ * docs source, not part of kie's request format — see findRefField.
  *
  * @returns {{name: string, kind: 'image'|'video'|'audio'|null, maxItems: number|null}[]}
  */
 export function detectInputFileFields(props) {
   const out = [];
+  const seen = new Set();
   for (const [raw, def] of Object.entries(props ?? {})) {
     if (!def || typeof def !== 'object' || !isUrlField(def)) continue;
     const name = raw.trim();
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
     const kind = inputFileKind(name, def);
-    if (kind || URL_NAME.test(name)) out.push({ name, kind, maxItems: itemCeiling(def) });
+    if (!kind && !URL_NAME.test(name)) continue;
+    seen.add(key);
+    out.push({ name, kind, maxItems: itemCeiling(def) });
   }
   return out;
 }
 
 /**
- * The model's media inputs OTHER than reference images: video, audio, and
- * whatever kind kie.ai publishes next — a new one lands here without a new
- * field in the contract.
+ * Every file input the model has — images included — each with its kind, its
+ * ceiling and, where the name states one, its role.
  *
- * Images are absent on purpose. Where they go is decided in exactly one place
- * (refField), and a second list repeating that answer is precisely how the two
- * came to disagree in 0.2.0. A caller asking "can I attach a picture" reads
- * refField; "can I attach a clip" reads this.
+ * Images used to be left out of this list on purpose: where they go was decided
+ * in exactly one place (refField), and a second list repeating that answer is
+ * how two answers come to disagree. The cost of that rule turned out to be
+ * measurable: 15 models have a SECOND image input — a closing frame, a mask, a
+ * character reference — and with only one name to report, those inputs did not
+ * exist as far as any consumer could tell.
  *
- * A field whose kind could not be established is not listed either: an
- * unclassified URL field is a question, and answering it by guess costs a paid
- * generation that ignored the file.
+ * So the list grew to hold them, and `refField` stopped being a second answer:
+ * it is now a POINTER into this list (the entry stamped `role: "primary"`).
+ * There is still exactly one answer, and nothing for the two to disagree about.
  *
- * @returns {{name: string, kind: 'video'|'audio', maxItems: number|null}[]} empty
- *   when the model takes no media beyond images
+ * @returns {{name: string, kind: 'image'|'video'|'audio'|null, maxItems: number|null, role: string|null}[]}
+ */
+export function inputFiles(props) {
+  const ref = findRefField(props)?.name?.toLowerCase() ?? null;
+  return detectInputFileFields(props).map((f) => ({
+    ...f,
+    role: f.name.toLowerCase() === ref ? 'primary' : fileRole(f.name),
+  }));
+}
+
+/**
+ * The model's media inputs other than images: video, audio, and whatever kind
+ * kie.ai publishes next — a new one lands here without a new field in the
+ * contract. A thin view over inputFiles(), kept because "can I attach a clip"
+ * is a question worth asking on its own.
+ *
+ * @returns {{name: string, kind: 'video'|'audio', maxItems: number|null}[]}
  */
 export function mediaInputs(props) {
-  return detectInputFileFields(props).filter((f) => f.kind && f.kind !== 'image');
+  return inputFiles(props).filter((f) => f.kind && f.kind !== 'image');
 }
 
 /**
@@ -519,14 +595,93 @@ export function refFieldDef(model) {
 }
 
 /**
- * The model's media inputs the same way modelRefField answers for images: the
+ * The model's file inputs the same way modelRefField answers for references: the
  * catalog first, because that is what `sync` recorded, then the stored schema,
- * so a catalog written before 0.4.0 answers without a re-sync.
+ * so an entry written before the field existed answers without a re-sync.
  *
- * @returns {{name: string, kind: 'video'|'audio', maxItems: number|null}[]}
+ * The stored list is also re-derived when it contradicts the pointer into it. A
+ * catalog written by 0.4.0 lists video and audio but no images, so its
+ * `refField` names a field its own `inputFiles` does not contain — the one state
+ * the two must never be in. Re-deriving from the stored schema is what keeps the
+ * invariant true for a caller who has not run `sync` since upgrading; when there
+ * is no schema to re-derive from, the stored list stands, because a shorter list
+ * is still better than an empty one.
+ *
+ * @returns {{name: string, kind: string|null, maxItems: number|null, role: string|null}[]}
  */
 export function modelInputFiles(model) {
-  return model?.limits?.inputFiles ?? mediaInputs(model?.inputSchema);
+  return resolveInputFiles(model?.limits, model?.inputSchema);
+}
+
+/**
+ * The same resolution the catalog performs when it normalises an entry, kept
+ * here so the two cannot answer differently.
+ *
+ * @param {object} [limits] the stored `limits` (refField, inputFiles)
+ * @param {object} [schema] the stored `inputSchema`
+ */
+export function resolveInputFiles(limits, schema) {
+  const stored = Array.isArray(limits?.inputFiles) ? limits.inputFiles : null;
+  if (!stored) return inputFiles(schema);
+
+  const ref = limits?.refField;
+  // A list that has a home for the refField is a whole answer — that is what
+  // `sync` recorded, and it wins.
+  if (!ref || stored.some((f) => sameField(f?.name, ref))) return stored;
+  if (!schema) return stored;
+
+  // It does not, so it was written by a version that left images out. Re-derive
+  // from the schema, and keep whatever the stored list knew that the derivation
+  // could not work out for itself — a hand-written entry may carry a kind for a
+  // field whose description says nothing at all.
+  const merged = new Map();
+  for (const f of inputFiles(schema)) merged.set(String(f.name).trim().toLowerCase(), f);
+  for (const f of stored) {
+    const key = String(f?.name ?? '').trim().toLowerCase();
+    if (!key) continue;
+    const derived = merged.get(key);
+    merged.set(
+      key,
+      derived
+        ? { ...derived, kind: derived.kind ?? f.kind ?? null }
+        : { name: String(f.name).trim(), kind: f.kind ?? null, maxItems: f.maxItems ?? null, role: f.role ?? null },
+    );
+  }
+  return [...merged.values()];
+}
+
+/** Two field names are the same field — see findRefField on trailing spaces. */
+const sameField = (a, b) => String(a ?? '').trim().toLowerCase() === String(b ?? '').trim().toLowerCase();
+
+/**
+ * One named file input of this model, null when it has no such field. This is
+ * what `--file <field>=<path>` is checked against: a field the model does not
+ * declare must be refused before the task is created, because kie.ai accepts an
+ * unknown field, charges for it and generates without the file.
+ *
+ * @returns {{name: string, kind: string|null, maxItems: number|null, role: string|null}|null}
+ */
+export function modelFileField(model, field) {
+  return modelInputFiles(model).find((f) => sameField(f.name, field)) ?? null;
+}
+
+export function fileFieldDef(model, field) {
+  return fieldDef(model, field);
+}
+
+/**
+ * Files already sitting in one named field of `--input`. The same accounting
+ * countInputRefs does for references: a flag appends to what is there, and the
+ * declared ceiling applies to the sum.
+ *
+ * @returns {number}
+ */
+export function countInputField(input, field) {
+  if (!field || !input) return 0;
+  const name = String(field).trim();
+  const value = input[name] ?? input[`${name} `];
+  if (Array.isArray(value)) return value.length;
+  return value ? 1 : 0;
 }
 
 /**
@@ -552,11 +707,7 @@ export function mediaFieldDef(model, kind) {
  * @returns {number}
  */
 export function countInputMedia(model, input, kind) {
-  const field = modelMediaField(model, kind)?.name;
-  if (!field || !input) return 0;
-  const value = input[field] ?? input[`${field} `];
-  if (Array.isArray(value)) return value.length;
-  return value ? 1 : 0;
+  return countInputField(input, modelMediaField(model, kind)?.name);
 }
 
 /**
@@ -567,11 +718,7 @@ export function countInputMedia(model, input, kind) {
  * @returns {number}
  */
 export function countInputRefs(model, input) {
-  const field = modelRefField(model);
-  if (!field || !input) return 0;
-  const value = input[field] ?? input[`${field} `];
-  if (Array.isArray(value)) return value.length;
-  return value ? 1 : 0;
+  return countInputField(input, modelRefField(model));
 }
 
 /**
@@ -584,8 +731,32 @@ export function countInputRefs(model, input) {
  * 2 — reference field detected by name AND shape, reported as limits.refField.
  * 3 — video and audio inputs reported as limits.inputFiles, and the declared
  *     "Accepted types:" sentence read in all four spellings kie.ai uses.
+ * 4 — limits.inputFiles holds EVERY file input including images, each with a
+ *     role; video and audio also detected by name plus prose; schema keys
+ *     trimmed and de-duplicated.
  */
-export const SPEC_PARSER = 3;
+export const SPEC_PARSER = 4;
+
+/**
+ * Property names as the request format has them: trimmed, and with a key that
+ * collides with an earlier one once trimmed dropped rather than kept alongside
+ * it. Two docs pages carry a stray space (`image_urls `, `reference_image `),
+ * and one of them publishes the spaced and the unspaced spelling of the same
+ * field — a consumer reading the schema saw two fields where the model has one.
+ *
+ * First spelling wins, so the answer does not depend on key order beyond what
+ * the page itself states.
+ */
+export function normalizeSchemaKeys(schema) {
+  if (!schema || typeof schema !== 'object') return schema ?? null;
+  const out = {};
+  for (const [raw, def] of Object.entries(schema)) {
+    const name = raw.trim();
+    if (name in out) continue;
+    out[name] = def;
+  }
+  return out;
+}
 
 /** Extracts everything the catalog needs from a page's OpenAPI block. */
 export function parseModelPage(markdown, page) {
@@ -604,7 +775,10 @@ export function parseModelPage(markdown, page) {
   if (!slug || typeof slug !== 'string') return null;
 
   const input = schema.properties.input ?? {};
-  const props = input.properties ?? {};
+  // Trimmed and de-duplicated here rather than on read: the stray space is a
+  // typo in the docs source, and everything downstream — the stored schema, the
+  // field list, the request itself — should never have to know about it.
+  const props = normalizeSchemaKeys(input.properties ?? {}) ?? {};
 
   const inputSchema = {};
   for (const [name, def] of Object.entries(props)) {
@@ -638,11 +812,12 @@ export function parseModelPage(markdown, page) {
       // cannot answer that — see refLimits().
       refField,
       maxRefs,
-      // The same answer for the files that are not reference images: video and
-      // audio inputs, each with its field and ceiling. `modes` cannot stand in
-      // for this — wan/2-6-video-to-video takes a video and is listed
-      // text-to-video, wan/2-7-videoedit takes one and is listed image-to-image.
-      inputFiles: mediaInputs(props),
+      // Every file the model takes, images included, each with its field, its
+      // ceiling and its role — `refField` above is the entry marked "primary".
+      // `modes` cannot stand in for this: wan/2-6-video-to-video takes a video
+      // and is listed text-to-video, wan/2-7-videoedit takes one and is listed
+      // image-to-image.
+      inputFiles: inputFiles(props),
       maxPromptChars: props.prompt?.maxLength ?? null,
       aspectRatios: props.aspect_ratio?.enum ?? props.image_size?.enum ?? null,
       maxDurationSec: durField?.maximum ?? (durEnum?.length ? Math.max(...durEnum) : null),
@@ -1187,6 +1362,14 @@ export async function buildCatalog({ timeoutMs = 30_000, onProgress, previousMod
       // attach button.
       withVideoInput: models.filter((m) => (m.limits?.inputFiles ?? []).some((f) => f.kind === 'video')).length,
       withAudioInput: models.filter((m) => (m.limits?.inputFiles ?? []).some((f) => f.kind === 'audio')).length,
+      // Models with a SECOND image input — a closing frame, a mask, a character
+      // reference. Counted for the same reason: these were the fields nothing
+      // could name while refField was the only answer, and a rule change that
+      // quietly loses them again should show up here rather than in a screen
+      // that stops offering the slot.
+      withExtraImageInput: models.filter(
+        (m) => (m.limits?.inputFiles ?? []).filter((f) => f.kind === 'image' && f.name !== m.limits?.refField).length > 0,
+      ).length,
       imageInputMissing: imageInputMissing.length,
       unmatchedPrices: unmatched.length,
       unmatchedNamed: unmatchedNamed.length,

@@ -13,6 +13,14 @@ import { auth } from './errors.mjs';
 export const SERVICE = 'kie';
 export const CONTRACT = '1';
 
+/**
+ * Read from package.json rather than typed here. The envelope's `meta.cliVersion`
+ * was a separate literal and had said 0.1.0 since the first release — a version
+ * a consumer reads and cannot act on is worse than none, and the only way it
+ * stays right is to have one copy of it.
+ */
+export const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
 export const GCV_HOME = process.env.GCV_HOME || join(homedir(), '.gcv');
 export const CONFIG_PATH = join(GCV_HOME, 'config.json');
 export const CACHE_DIR = join(GCV_HOME, 'cache', SERVICE);

@@ -15,7 +15,7 @@ import { EXIT, GcvError, usage, notSupported } from '../src/errors.mjs';
 import { initOutput, ok, fail, table, color, event } from '../src/output.mjs';
 import { COMMANDS, ALIASES, renderOverview, renderCommand } from '../src/help.mjs';
 
-const VERSION = '0.4.0';
+const VERSION = cfg.VERSION;
 
 // ── argument parsing ─────────────────────────────────────────────────────────
 
@@ -51,6 +51,31 @@ function parseArgs(argv) {
     else flags[name] = value;
   }
   return { flags, positional };
+}
+
+/**
+ * `--file <field>=<path|url>`, repeatable — a file addressed to a named input
+ * field of the model. The split is on the FIRST `=`, because a URL carries its
+ * own: `--file last_frame_url=https://x/y?sig=a=b` names one field and one URL.
+ *
+ * A bare `--file ./x.png` is rejected rather than guessed at: which field it was
+ * meant for is exactly the question this flag exists to answer, and the wrong
+ * answer is a paid generation that ignored the file.
+ *
+ * @returns {{field: string, value: string}[]}
+ */
+function parseFileFlags(raw) {
+  return (raw ?? []).map((entry) => {
+    const s = String(entry);
+    const eq = s.indexOf('=');
+    if (eq < 1) {
+      throw usage(
+        `--file needs a field name: --file <field>=<path|url> (got "${s}"). ` +
+          `The fields a model takes are in limits.inputFiles: gcv-kie catalog show <model> --json.`,
+      );
+    }
+    return { field: s.slice(0, eq).trim(), value: s.slice(eq + 1) };
+  });
 }
 
 /** --input accepts a JSON string or @path-to-file. */
@@ -285,7 +310,12 @@ const commands = {
   },
 
   async estimate(flags) {
-    if (!flags.model) throw usage('gcv-kie estimate --model <id> [--count N] [--input JSON] [--ref FILE]... [--video FILE] [--audio FILE]');
+    if (!flags.model) {
+      throw usage(
+        'gcv-kie estimate --model <id> [--count N] [--input JSON] [--ref FILE]... ' +
+          '[--video FILE] [--audio FILE] [--file FIELD=FILE]...',
+      );
+    }
     const r = gen.estimate({
       model: flags.model,
       count: num(flags.count, 'count') ?? 1,
@@ -296,6 +326,7 @@ const commands = {
       // own field later. Without them the estimate quotes the wrong variant.
       videos: flags.video || [],
       audios: flags.audio || [],
+      files: parseFileFlags(flags.file),
     });
     return ok(r, {}, (d) => {
       if (!d.known) return color.yellow(d.hint);
@@ -314,7 +345,7 @@ const commands = {
     if (!flags.model) {
       throw usage(
         'gcv-kie generate --model <id> --prompt <text> [--ref FILE]... [--video FILE] [--audio FILE] ' +
-          '[--wait] [--out DIR] [--no-download]',
+          '[--file FIELD=FILE]... [--wait] [--out DIR] [--no-download]',
       );
     }
     // Before the key: a model switched off here is not going to be called
@@ -365,6 +396,10 @@ const commands = {
       // it is refusing.
       videos: flags.video || [],
       audios: flags.audio || [],
+      // --ref/--video/--audio cover the main input of each kind. Everything else
+      // the model declares — a closing frame, a mask, a second reference — is
+      // addressed by name, because only the model knows what it calls them.
+      files: parseFileFlags(flags.file),
       count: num(flags.count, 'count') ?? 1,
       out,
       wait: !!flags.wait,
@@ -387,7 +422,10 @@ const commands = {
           // The one thing a dry run must not keep to itself: which field each
           // file lands in. Wrong field = paid generation without it.
           (d.refField ? color.dim(`\nreferences → input.${d.refField}`) : '') +
-          (d.mediaFields ?? []).map((m) => color.dim(`\n${m.kind} → input.${m.field}`)).join('')
+          (d.mediaFields ?? []).map((m) => color.dim(`\n${m.kind} → input.${m.field}`)).join('') +
+          (d.fileFields ?? [])
+            .map((f) => color.dim(`\n--file → input.${f.field}${f.role ? ` (${f.role})` : ''}`))
+            .join('')
         );
       }
       const warn = d.warnings?.length ? d.warnings.map((w) => color.yellow(`! ${w}`)).join('\n') + '\n\n' : '';
@@ -618,6 +656,7 @@ const commands = {
         `  ${String(s.withRefField ?? 0).padStart(4)} accept reference images ${color.dim('(--ref goes into the field each model names)')}\n` +
         `  ${String(s.withVideoInput ?? 0).padStart(4)} accept a video on the input ${color.dim('(--video; limits.inputFiles names the field)')}\n` +
         `  ${String(s.withAudioInput ?? 0).padStart(4)} accept an audio track ${color.dim('(--audio; lip-sync and avatar models)')}\n` +
+        `  ${String(s.withExtraImageInput ?? 0).padStart(4)} take a second image ${color.dim('(closing frame, mask, character reference — --file <field>=<path>)')}\n` +
         `  ${String(s.pricedBySlug).padStart(4)} price rows carried an exact slug ${color.dim('(matched without guessing)')}\n` +
         `  ${String(s.unmatchedPrices).padStart(4)} price rows not matched to any model\n` +
         (s.unmatchedNamed

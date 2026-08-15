@@ -22,7 +22,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { CATALOG_PATH, CACHE_DIR, ensureHome, creditsToUsd, creditUsdRate, setConfigValue, SERVICE } from './config.mjs';
 import { GcvError, validation } from './errors.mjs';
-import { refLimits, mediaInputs } from './registry.mjs';
+import { refLimits, resolveInputFiles, normalizeSchemaKeys } from './registry.mjs';
 
 const TTL_DAYS = 7;
 
@@ -182,12 +182,21 @@ export function normalizeModel(m) {
   if (!m?.id) throw validation('Model entry has no id field');
   const credits = m.price?.credits ?? null;
   const creditsMax = m.price?.creditsMax ?? credits;
+  // The stored schema is the request format, so the stray space two docs pages
+  // put in a property name is dropped here as well as at parse time — an entry
+  // written by an older version must not keep offering a phantom second field.
+  const schema = normalizeSchemaKeys(m.inputSchema) ?? null;
   // A catalog written before `refField` (0.3.0) or `inputFiles` (0.4.0) existed
   // still carries the schema both are derived from, so they are re-derived on
   // read rather than demanding a re-sync. Nothing is invented here: the answer
   // comes from the stored schema.
-  const derivedRefs = refLimits(m.inputSchema ?? {});
-  const derivedFiles = mediaInputs(m.inputSchema ?? {});
+  const derivedRefs = refLimits(schema ?? {});
+  const refField = m.limits?.refField ?? derivedRefs.refField;
+  // A list written by 0.4.0 holds video and audio but no images, so it can name
+  // no home for the refField above — the one state the pointer and the list must
+  // never be in. resolveInputFiles repairs that from the stored schema, and it is
+  // the same call `generate` makes, so the two cannot answer differently.
+  const files = resolveInputFiles({ ...m.limits, refField }, schema);
   return {
     id: String(m.id),
     provider: 'kie',
@@ -211,20 +220,19 @@ export function normalizeModel(m) {
       // Which input field takes reference images, null when the model takes
       // none. This — not maxRefs — is the answer to "does it accept refs":
       // maxRefs null means "no limit declared" for a model that does accept them.
-      refField: m.limits?.refField ?? derivedRefs.refField,
+      refField,
       maxRefs: m.limits?.maxRefs ?? derivedRefs.maxRefs,
-      // Video, audio and any future kind of file the model takes besides
-      // reference images: [{name, kind, maxItems}], empty when it takes none.
-      // A list rather than a field per kind, so a new kind needs no new field
-      // in the contract. Images are not repeated here — refField is the single
-      // place that decides where those go.
-      inputFiles: m.limits?.inputFiles ?? derivedFiles,
+      // Every file input the model has: [{name, kind, maxItems, role}], empty
+      // when it takes none. A list rather than a field per kind, so a new kind
+      // needs no new field in the contract. `refField` above is not a second
+      // answer beside it — it is the name of the entry marked role "primary".
+      inputFiles: files,
       maxPromptChars: m.limits?.maxPromptChars ?? null,
       aspectRatios: m.limits?.aspectRatios ?? null,
       maxDurationSec: m.limits?.maxDurationSec ?? null,
       resolutions: m.limits?.resolutions ?? null,
     },
-    inputSchema: m.inputSchema ?? null,
+    inputSchema: schema,
     required: m.required ?? null,
     endpoint: m.endpoint ?? null,
     title: m.title ?? null,

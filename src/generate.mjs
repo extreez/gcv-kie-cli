@@ -19,8 +19,11 @@ import {
   detectInputFileFields,
   modelInputFiles,
   modelMediaField,
+  modelFileField,
   mediaFieldDef,
+  fileFieldDef,
   countInputMedia,
+  countInputField,
 } from './registry.mjs';
 import { creditsToUsd } from './config.mjs';
 import { GcvError, validation, budget } from './errors.mjs';
@@ -43,6 +46,45 @@ const MEDIA_KINDS = [
 
 /** Human-readable "it does take video_url (video), audio_url (audio)". */
 const nameFields = (files) => files.map((f) => `${f.name}${f.kind ? ` (${f.kind})` : ''}`).join(', ');
+
+/** Same, with the role spelled out: "last_frame_url (image, end-frame)". */
+const nameSlots = (files) =>
+  files.map((f) => `${f.name} (${[f.kind, f.role].filter(Boolean).join(', ') || 'file'})`).join(', ');
+
+/**
+ * `--file <field>=<path|url>` grouped by the field it names, in the order the
+ * flags were given. The field is the model's own, so nothing here is guessed —
+ * preflight either finds that field in the schema or refuses the call.
+ *
+ * @param {{field: string, value: string}[]} files
+ * @returns {Map<string, string[]>}
+ */
+function groupByField(files) {
+  const byField = new Map();
+  for (const { field, value } of files) {
+    const key = String(field).trim();
+    if (!byField.has(key)) byField.set(key, []);
+    byField.get(key).push(value);
+  }
+  return byField;
+}
+
+/**
+ * The same files sorted by the kind the CATALOG gives their field, so the
+ * estimate can charge for them the way the price list does. A field the catalog
+ * cannot classify contributes to no axis at all — the price of a guess here is
+ * a number the user plans against.
+ *
+ * @returns {{image: string[], video: string[], audio: string[]}}
+ */
+function foldNamedFiles(model, files = []) {
+  const out = { image: [], video: [], audio: [] };
+  for (const { field, value } of files) {
+    const kind = modelFileField(model, field)?.kind;
+    if (kind && out[kind]) out[kind].push(value);
+  }
+  return out;
+}
 
 /**
  * Fills in required schema fields for which the model already documents a
@@ -71,7 +113,7 @@ function applyRequiredDefaults(model, input) {
  * original one, is what must flow on into estimate()/createTask().
  * @returns {{ok: boolean, warnings: string[], model: object, input: object}}
  */
-export function preflight({ model: modelId, input, refs = [], videos = [], audios = [], count = 1 }) {
+export function preflight({ model: modelId, input, refs = [], videos = [], audios = [], files: fileArgs = [], count = 1 }) {
   const warnings = [];
   // Before anything else: a switched-off model must not reach validation, let
   // alone createTask. This is the guard the switch exists for.
@@ -139,7 +181,10 @@ export function preflight({ model: modelId, input, refs = [], videos = [], audio
 
     const target = modelMediaField(model, kind);
     if (!target) {
-      const other = modelInputFiles(model).filter((f) => f.kind !== kind);
+      // Only the other MEDIA kinds get the "goes in with --video/--audio" hint;
+      // images have their own flags (--ref for the primary one, --file for the
+      // rest) and offering --video for an image field would be a wrong answer.
+      const other = modelInputFiles(model).filter((f) => f.kind && f.kind !== kind && f.kind !== 'image');
       throw validation(
         `Model ${model.id} does not accept ${kind} on the input: its schema has no ${kind} field, so ` +
           `${files.length === 1 ? 'the file' : `all ${files.length} files`} would be dropped and the ` +
@@ -181,9 +226,76 @@ export function preflight({ model: modelId, input, refs = [], videos = [], audio
     mediaFields.push({ kind, field: target.name, count: files.length });
   }
 
+  // ── --file <field>=<path>: a file addressed to a named field ───────────────
+  //
+  // --ref/--video/--audio each cover the PRIMARY input of one kind. A model may
+  // have more than one — a closing frame, a mask, a character reference beside
+  // the picture being edited — and those fields have no flag of their own, so
+  // the caller names the field. Everything else is the same as --ref: a local
+  // path is uploaded, and a field the model does not declare is refused here,
+  // where a refusal is still free.
+  const declared = modelInputFiles(model);
+  const fileFields = [];
+  for (const [field, values] of groupByField(fileArgs)) {
+    if (!field) throw validation('--file needs a field name: --file <field>=<path|url>');
+
+    const slot = modelFileField(model, field);
+    const inSchema = fileFieldDef(model, field);
+    // A field nobody declares is the whole bug this guard exists for: kie.ai
+    // accepts an unknown key, charges for the task and generates without the
+    // file, so the only cheap moment to say no is now.
+    if (!slot && !(inSchema && model.inputSchema)) {
+      throw validation(
+        `Model ${model.id} has no input field "${field}", so ` +
+          `${values.length === 1 ? 'the file' : `all ${values.length} files`} would be dropped and the ` +
+          `generation billed without ${values.length === 1 ? 'it' : 'them'}. ` +
+          (declared.length
+            ? `The fields it does take: ${nameSlots(declared)}.`
+            : model.inputSchema
+              ? `It takes no files at all (schema fields: ${Object.keys(model.inputSchema).join(', ')}).`
+              : `Its schema was never parsed — refresh it: gcv-kie sync.`),
+        { field, given: values.length, inputFiles: declared },
+      );
+    }
+    // Declared in limits.inputFiles but absent from the schema: a hand-written
+    // entry, or a schema that moved under an imported one. Same outcome as
+    // above — accepted, billed, ignored — so it is refused the same way.
+    if (slot && model.inputSchema && !inSchema) {
+      throw validation(
+        `Model ${model.id} lists "${slot.name}" among its input files, but its schema has no such field ` +
+          `(it has: ${Object.keys(model.inputSchema).join(', ')}). Sending the file there would be ` +
+          `accepted and billed, and it would be ignored.`,
+        { field: slot.name, schemaFields: Object.keys(model.inputSchema) },
+      );
+    }
+
+    const name = slot?.name ?? String(field).trim();
+    const ceiling = slot ? slot.maxItems : inSchema?.type === 'array' ? (inSchema.maxItems ?? null) : 1;
+    // Everything else headed for the SAME field counts towards its ceiling:
+    // --input put some there, and --ref/--video/--audio may name it too.
+    const alsoHeaded =
+      (sameName(name, refField) ? refs.length : 0) +
+      mediaFields.filter((m) => sameName(m.field, name)).reduce((s, m) => s + m.count, 0);
+    const total = values.length + alsoHeaded + countInputField(input, name);
+    if (ceiling != null && total > ceiling) {
+      throw validation(
+        `Model ${model.id} accepts at most ${ceiling} file(s) in ${name}, ${total} given` +
+          (total > values.length ? ` (${values.length} via --file, ${total - values.length} from --input and the other flags)` : ''),
+        { field: name, maxItems: ceiling, given: total, viaFile: values.length },
+      );
+    }
+
+    fileFields.push({ field: name, kind: slot?.kind ?? null, role: slot?.role ?? null, count: values.length, values });
+  }
+
   // Images already sitting in the model's own field count towards the limit:
-  // --ref does not replace them, it is appended to them.
-  const totalRefs = refs.length + countInputRefs(model, input);
+  // --ref does not replace them, it is appended to them. A --file naming the
+  // reference field is counted here too, not twice: its own ceiling check above
+  // already saw the --ref files, and this one sees the --file ones.
+  const refsViaFile = fileFields
+    .filter((f) => sameName(f.field, refField))
+    .reduce((s, f) => s + f.count, 0);
+  const totalRefs = refs.length + refsViaFile + countInputRefs(model, input);
   if (lim.maxRefs != null && totalRefs > lim.maxRefs) {
     throw validation(
       `Model ${model.id} accepts at most ${lim.maxRefs} references, ${totalRefs} given` +
@@ -218,20 +330,23 @@ export function preflight({ model: modelId, input, refs = [], videos = [], audio
   const hasMedia =
     videos.length ||
     audios.length ||
+    fileFields.length ||
     countInputMedia(model, input, 'video') ||
     countInputMedia(model, input, 'audio');
   if (!prompt && !countInputRefs(model, input) && !refs.length && !hasMedia) {
-    throw validation('Need --prompt, or at least one --ref/--video/--audio/--input with model parameters');
+    throw validation('Need --prompt, or at least one --ref/--video/--audio/--file/--input with model parameters');
   }
   if (count < 1 || count > 50) {
     throw validation(`--count is out of sane bounds: ${count} (allowed 1..50)`);
   }
 
-  for (const [label, files] of [['Reference', refs], ['Video', videos], ['Audio', audios]]) {
-    for (const f of files) {
-      if (!/^https?:\/\//.test(f) && !existsSync(f)) {
-        throw validation(`${label} not found and is not a URL: ${f}`);
-      }
+  const namedFiles = fileFields.flatMap((f) => f.values.map((v) => [`--file ${f.field}`, v]));
+  for (const [label, given] of [
+    ...[['Reference', refs], ['Video', videos], ['Audio', audios]].flatMap(([l, list]) => list.map((f) => [l, f])),
+    ...namedFiles,
+  ]) {
+    if (!/^https?:\/\//.test(given) && !existsSync(given)) {
+      throw validation(`${label} not found and is not a URL: ${given}`);
     }
   }
 
@@ -239,7 +354,10 @@ export function preflight({ model: modelId, input, refs = [], videos = [], audio
   // put there after this check and before createTask. Without this, recraft's
   // `image` — required AND the reference field — refused every call that passed
   // --ref, and volcengine's required video_url would refuse every --video.
-  const filledByFiles = new Set(mediaFields.map((m) => m.field.trim().toLowerCase()));
+  const filledByFiles = new Set([
+    ...mediaFields.map((m) => m.field.trim().toLowerCase()),
+    ...fileFields.map((f) => f.field.trim().toLowerCase()),
+  ]);
   if (refs.length && refField) filledByFiles.add(refField.trim().toLowerCase());
   const missingRequired = (model.required || []).filter(
     (f) => input[f] === undefined && !filledByFiles.has(String(f).trim().toLowerCase()),
@@ -252,8 +370,11 @@ export function preflight({ model: modelId, input, refs = [], videos = [], audio
     );
   }
 
-  return { ok: true, warnings, model, input, refField, mediaFields };
+  return { ok: true, warnings, model, input, refField, mediaFields, fileFields };
 }
+
+/** Two field names are the same field — the docs' stray spaces do not count. */
+const sameName = (a, b) => !!a && !!b && String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
 
 /**
  * Cost estimate. Spends no money.
@@ -269,12 +390,23 @@ export function preflight({ model: modelId, input, refs = [], videos = [], audio
  * `estCreditsMax` the upper. Safety limits use the UPPER bound: understating an
  * estimate is more dangerous than overstating it. An unknown price stays unknown.
  */
-export function estimate({ model: modelId, count = 1, input = {}, refs = [], videos = [], audios = [] }) {
+export function estimate({ model: modelId, count = 1, input = {}, refs = [], videos = [], audios = [], files = [] }) {
   // Costing a model you have forbidden yourself to call is a trap: the number
   // looks like a plan, and the plan cannot be carried out.
   catalog.assertEnabled(modelId);
   const { model, staleness } = catalog.show(modelId);
   const price = model.price ?? {};
+
+  // A file addressed by --file is priced as what it IS, not as a nameless extra:
+  // an image counts towards the input-image surcharge, a clip towards the "with
+  // video on the input" axis of the price list. Sorting it by the kind the
+  // catalog gives the field is the only honest way to do that — quoting the
+  // cheaper "no video on input" variant for a call that carries one is how an
+  // estimate lies.
+  const byKind = foldNamedFiles(model, files);
+  refs = [...refs, ...byKind.image];
+  videos = [...videos, ...byKind.video];
+  audios = [...audios, ...byKind.audio];
 
   let perUnit = price.credits ?? null;
   let perUnitMax = price.creditsMax ?? perUnit;
@@ -448,6 +580,7 @@ export async function generate(apiKey, opts) {
     refs = [],
     videos = [],
     audios = [],
+    files = [],
     count = 1,
     out = null,
     wait = false,
@@ -468,9 +601,9 @@ export async function generate(apiKey, opts) {
 
   // pre.input carries the required-field defaults from the schema (see
   // applyRequiredDefaults). Everything downstream uses it, not the raw input.
-  const pre = preflight({ model: modelId, input, refs, videos, audios, count });
+  const pre = preflight({ model: modelId, input, refs, videos, audios, files, count });
   input = pre.input;
-  const est = estimate({ model: modelId, count, input, refs, videos, audios });
+  const est = estimate({ model: modelId, count, input, refs, videos, audios, files });
 
   guardBudget({ est, maxCostCredits, balance, count });
 
@@ -483,6 +616,7 @@ export async function generate(apiKey, opts) {
       // one question worth asking before paying: will the model see them?
       refField: refs.length ? pre.refField : null,
       mediaFields: pre.mediaFields,
+      fileFields: pre.fileFields.map(({ field, kind, role, count: n }) => ({ field, kind, role, count: n })),
       warnings: pre.warnings,
       totals: { estCredits: est.estCredits, creditsConsumed: 0, actualUsd: 0 },
     };
@@ -500,9 +634,15 @@ export async function generate(apiKey, opts) {
     putUrls(input, pre.refField, refFieldDef(pre.model), pre.model.limits?.maxRefs, urls);
   }
   for (const { kind, field } of pre.mediaFields) {
-    const files = kind === 'video' ? videos : audios;
-    const urls = await resolveFiles(apiKey, files, timeoutMs);
+    const sent = kind === 'video' ? videos : audios;
+    const urls = await resolveFiles(apiKey, sent, timeoutMs);
     putUrls(input, field, mediaFieldDef(pre.model, kind), modelMediaField(pre.model, kind)?.maxItems, urls);
+  }
+  // Last, so a --file naming the same array field as --ref lands after it: the
+  // caller wrote --ref first, and the order of the list is the order they gave.
+  for (const { field, values } of pre.fileFields) {
+    const urls = await resolveFiles(apiKey, values, timeoutMs);
+    putUrls(input, field, fileFieldDef(pre.model, field), modelFileField(pre.model, field)?.maxItems, urls);
   }
 
   const key = userKey || ledger.idempotencyKey({ model: modelId, input, count });

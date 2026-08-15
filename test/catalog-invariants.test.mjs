@@ -6,7 +6,8 @@
  * fixtures/catalog-schemas.json is a snapshot of every model's input schema,
  * reduced to what the detection actually reads: field name, type, item limit,
  * whether the field declares accepted file types, and whether its description
- * mentions an image. Each entry carries the expected {refField, maxRefs}.
+ * mentions an image, a video or a sound. Each entry carries the expected
+ * {refField, maxRefs}.
  *
  * Those expectations were reviewed by hand, not merely recorded: 76 models take
  * reference images, 59 take none, and the three models that name an image in
@@ -19,19 +20,31 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { refLimits, detectInputFileFields, mediaInputs } from '../src/registry.mjs';
+import { refLimits, detectInputFileFields, mediaInputs, inputFiles } from '../src/registry.mjs';
 
 const CATALOG = JSON.parse(readFileSync(new URL('./fixtures/catalog-schemas.json', import.meta.url), 'utf8'));
 
-/** Rebuilds a schema the detector can read from the reduced fixture. */
+/**
+ * Rebuilds a schema the detector can read from the reduced fixture.
+ *
+ * `mentionsImage`/`mentionsVideo`/`mentionsAudio` stand in for the real
+ * description: the detector reads prose only to confirm what a field NAME
+ * already said, so which of those three words the sentence contains is the whole
+ * of what it needs — see mediaKindByName and looksLikeImage in registry.mjs.
+ */
 function schemaOf(entry) {
   const props = {};
   for (const [name, f] of Object.entries(entry.fields)) {
     const def = { type: f.type };
     if (f.maxItems) def.maxItems = f.maxItems;
     if (f.enum) def.enum = ['a', 'b'];
+    const mentions = [
+      f.mentionsImage ? 'image' : null,
+      f.mentionsVideo ? 'video' : null,
+      f.mentionsAudio ? 'audio' : null,
+    ].filter(Boolean);
     if (f.accepts) def.description = `(File URL after upload, not file content; Accepted types: ${f.accepts})`;
-    else if (f.mentionsImage) def.description = 'image on the input';
+    else if (mentions.length) def.description = `${mentions.join(' and ')} on the input`;
     props[name] = def;
   }
   return props;
@@ -126,6 +139,11 @@ const VIDEO_INPUTS = {
   'topaz/video-upscale': 'video_url',
   'happyhorse/video-edit': 'video_url',
   'volcengine/video-to-video-lip-sync': 'video_url',
+  // Added in 0.5.0. kie.ai declares no accepted types for it and the old
+  // name-only rule could not see it, so the model — an image-to-video one, i.e.
+  // a "create" model that also continues an existing clip — looked as though it
+  // took no video at all.
+  'wan/2-7-image-to-video': 'first_clip_url',
 };
 
 const AUDIO_INPUTS = {
@@ -164,15 +182,30 @@ test('exactly these models take an audio track, in exactly these fields', () => 
 });
 
 test('modes cannot answer the question inputFiles answers', () => {
-  // The reason this field exists at all. Not one of the nine models that take a
-  // video is filed under a mode that says so: five are text-to-video, two
+  // The reason this field exists at all. Not one of the ten models that take a
+  // video is filed under a mode that says so: five are text-to-video, three
   // image-to-video, two image-to-image. A wrapper splitting "create" from "edit"
-  // by mode gets all nine wrong.
+  // by mode gets all ten wrong — and wan/2-7-image-to-video shows why the split
+  // is wrong in principle too: it is a create model that also takes a clip.
   const misfiled = Object.keys(VIDEO_INPUTS).filter((id) => {
     const modes = CATALOG.find((e) => e.id === id)?.modes ?? [];
     return !modes.some((m) => m.startsWith('video-to-'));
   });
-  assert.equal(misfiled.length, 9, `modes now describe video input for: ${misfiled.join(', ')}`);
+  assert.equal(misfiled.length, 10, `modes now describe video input for: ${misfiled.join(', ')}`);
+});
+
+test('a video input is found on a field kie.ai declares no types for', () => {
+  // The gap 0.5.0 closes. "First clip video URL, used for video continuation" —
+  // no "Accepted types:" sentence anywhere, so the declared-types rung says
+  // nothing and the field used to vanish from the catalog entirely.
+  const wan = CATALOG.find((e) => e.id === 'wan/2-7-image-to-video');
+  const clip = inputFiles(schemaOf(wan)).find((f) => f.name === 'first_clip_url');
+  assert.deepEqual(clip, { name: 'first_clip_url', kind: 'video', maxItems: 1, role: 'start-frame' });
+  // Its audio input is still there, and the frame fields are still images.
+  assert.deepEqual(
+    inputFiles(schemaOf(wan)).map((f) => `${f.name}:${f.kind}`),
+    ['first_frame_url:image', 'last_frame_url:image', 'first_clip_url:video', 'driving_audio_url:audio'],
+  );
 });
 
 test('a model may take video and audio at once', () => {
@@ -219,4 +252,95 @@ test('every declared maxRefs is a positive number or an honest null', () => {
     }
     assert.ok(maxRefs === null || (Number.isInteger(maxRefs) && maxRefs > 0), `${entry.id}: maxRefs ${maxRefs}`);
   }
+});
+
+// ── The full file list, images included ──────────────────────────────────────
+
+/**
+ * The image inputs that are NOT where `--ref` goes: a frame to end on, a mask to
+ * paint through, a character reference beside the picture being edited. Written
+ * out for the same reason the video list is: these fields are what a wrapper
+ * draws its extra slots from, and a count that drifts can be "fixed" by editing
+ * the number.
+ *
+ * Every one of them was unreachable before 0.5.0 — `refField` names one field,
+ * and there was nowhere else for a second image to be reported.
+ */
+const EXTRA_IMAGE_INPUTS = {
+  'bytedance/seedance-2': 'first_frame_url:start-frame, last_frame_url:end-frame',
+  'bytedance/seedance-2-fast': 'first_frame_url:start-frame, last_frame_url:end-frame',
+  'bytedance/seedance-2-mini': 'first_frame_url:start-frame, last_frame_url:end-frame',
+  'bytedance/seedance-2-5': 'first_frame_url:start-frame, last_frame_url:end-frame',
+  'bytedance/v1-lite-image-to-video': 'end_image_url:end-frame',
+  'hailuo/02-image-to-video-pro': 'end_image_url:end-frame',
+  'hailuo/02-image-to-video-standard': 'end_image_url:end-frame',
+  'kling/v2-1-pro': 'tail_image_url:end-frame',
+  'minimax-h3/image-to-video': 'last_frame_url:end-frame',
+  'pixverse-v6/transition': 'last_frame_image_url:end-frame',
+  'wan/2-7-image-to-video': 'last_frame_url:end-frame',
+  'ideogram/character-edit': 'mask_url:mask, reference_image_urls:reference',
+  'ideogram/character-remix': 'reference_image_urls:reference',
+  'ideogram/v3-edit': 'mask_url:mask',
+  'omnihuman-1-5': 'mask_url:mask',
+};
+
+test('exactly these models have an image input beside the reference field', () => {
+  const got = {};
+  for (const entry of CATALOG) {
+    const props = schemaOf(entry);
+    const { refField } = refLimits(props);
+    const extra = inputFiles(props).filter((f) => f.kind === 'image' && f.name !== refField);
+    if (extra.length) got[entry.id] = extra.map((f) => `${f.name}:${f.role}`).join(', ');
+  }
+  assert.deepEqual(got, EXTRA_IMAGE_INPUTS);
+});
+
+test('refField always names an entry of inputFiles, and that entry is an image', () => {
+  // The invariant that lets refField stop being a second answer: it is a POINTER
+  // into the list. A pointer into nothing is the state 0.4.0's inputFiles was
+  // permanently in, and the state this whole shape exists to make impossible.
+  const broken = [];
+  for (const entry of CATALOG) {
+    const props = schemaOf(entry);
+    const { refField } = refLimits(props);
+    if (!refField) continue;
+    const hit = inputFiles(props).find((f) => f.name === refField);
+    if (!hit) broken.push(`${entry.id}: refField ${refField} is in no inputFiles entry`);
+    else if (hit.kind !== 'image') broken.push(`${entry.id}: refField ${refField} is a ${hit.kind} input`);
+    else if (hit.role !== 'primary') broken.push(`${entry.id}: refField ${refField} has role ${hit.role}`);
+  }
+  assert.deepEqual(broken, []);
+});
+
+test('exactly one entry per model is the primary one, and only when it takes references', () => {
+  for (const entry of CATALOG) {
+    const props = schemaOf(entry);
+    const primary = inputFiles(props).filter((f) => f.role === 'primary');
+    assert.equal(primary.length, refLimits(props).refField ? 1 : 0, `${entry.id}: ${primary.length} primary entries`);
+  }
+});
+
+test('every file input is classified — no field is listed as an unanswered question', () => {
+  // A URL-shaped field with kind null would be a slot a consumer cannot draw and
+  // this CLI cannot bill for. There are none today; if kie.ai ships a field shape
+  // nobody has seen, this is where it surfaces.
+  const unknown = [];
+  for (const entry of CATALOG) {
+    for (const f of inputFiles(schemaOf(entry))) {
+      if (!f.kind) unknown.push(`${entry.id}: ${f.name}`);
+    }
+  }
+  assert.deepEqual(unknown, []);
+});
+
+test('a trailing space in a docs key does not become a second, phantom field', () => {
+  // happyhorse/image-to-video is published with the stray space, and the page
+  // has been seen carrying both spellings at once. Either way the model has one
+  // field, and one is what the list must show.
+  const happy = CATALOG.find((e) => e.id === 'happyhorse/image-to-video');
+  const props = schemaOf(happy);
+  // Both spellings present, as the docs page has had them.
+  props['image_urls'] = { ...props['image_urls '] };
+  assert.deepEqual(inputFiles(props), [{ name: 'image_urls', kind: 'image', maxItems: 1, role: 'primary' }]);
+  assert.equal(refLimits(props).refField, 'image_urls');
 });
