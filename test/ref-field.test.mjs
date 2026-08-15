@@ -156,7 +156,9 @@ test('detectInputFileFields names what the model does take, for the refusal mess
     video_url: { type: 'string', description: `Source video ${accepts('video/mp4')}` },
     upscale_factor: { type: 'string', enum: ['2x', '4x'] },
   };
-  assert.deepEqual(detectInputFileFields(props), [{ name: 'video_url', kind: 'video' }]);
+  // maxItems is part of the answer since 0.4.0: a single-URL field takes exactly
+  // one file, and the catalog has to say so.
+  assert.deepEqual(detectInputFileFields(props), [{ name: 'video_url', kind: 'video', maxItems: 1 }]);
 });
 
 test('empty and malformed input do not throw', () => {

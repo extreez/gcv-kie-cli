@@ -1,6 +1,6 @@
 {
   "name": "gcv-kie",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "CLI for kie.ai: image, video and music generation with cost estimates, budget limits and a spend ledger.",
   "type": "module",
   "license": "MIT",

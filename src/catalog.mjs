@@ -22,7 +22,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { CATALOG_PATH, CACHE_DIR, ensureHome, creditsToUsd, creditUsdRate, setConfigValue, SERVICE } from './config.mjs';
 import { GcvError, validation } from './errors.mjs';
-import { refLimits } from './registry.mjs';
+import { refLimits, mediaInputs } from './registry.mjs';
 
 const TTL_DAYS = 7;
 
@@ -182,10 +182,12 @@ export function normalizeModel(m) {
   if (!m?.id) throw validation('Model entry has no id field');
   const credits = m.price?.credits ?? null;
   const creditsMax = m.price?.creditsMax ?? credits;
-  // A catalog written before `refField` existed still carries the schema the
-  // field is derived from, so it is re-derived on read rather than demanding a
-  // re-sync. Nothing is invented here: the answer comes from the stored schema.
+  // A catalog written before `refField` (0.3.0) or `inputFiles` (0.4.0) existed
+  // still carries the schema both are derived from, so they are re-derived on
+  // read rather than demanding a re-sync. Nothing is invented here: the answer
+  // comes from the stored schema.
   const derivedRefs = refLimits(m.inputSchema ?? {});
+  const derivedFiles = mediaInputs(m.inputSchema ?? {});
   return {
     id: String(m.id),
     provider: 'kie',
@@ -211,6 +213,12 @@ export function normalizeModel(m) {
       // maxRefs null means "no limit declared" for a model that does accept them.
       refField: m.limits?.refField ?? derivedRefs.refField,
       maxRefs: m.limits?.maxRefs ?? derivedRefs.maxRefs,
+      // Video, audio and any future kind of file the model takes besides
+      // reference images: [{name, kind, maxItems}], empty when it takes none.
+      // A list rather than a field per kind, so a new kind needs no new field
+      // in the contract. Images are not repeated here — refField is the single
+      // place that decides where those go.
+      inputFiles: m.limits?.inputFiles ?? derivedFiles,
       maxPromptChars: m.limits?.maxPromptChars ?? null,
       aspectRatios: m.limits?.aspectRatios ?? null,
       maxDurationSec: m.limits?.maxDurationSec ?? null,

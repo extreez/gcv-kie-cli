@@ -255,20 +255,38 @@ const NOT_A_REF =
   /mask|(^|_)(last|end|tail)(_|$)|(^|_)(size|resolution|count|format|quality|strength|weight|scale|fidelity|mode|type|style|ratio|source|orientation)(_|$)|^(num|max|min)_/;
 
 /**
- * What kind of file a field takes, read off the sentence kie.ai appends to every
- * file-URL field:
+ * The sentence kie.ai appends to a file-URL field, in every spelling it uses:
  *
  *   "(File URL after upload, not file content; Accepted types: image/jpeg, image/png)"
+ *   "(... not the file content; supported formats: audio/mpeg, audio/wav, ...)"
+ *   "... Accepted file types: audio/mpeg, audio/wav. Max file size: 10MB."
+ *   "(Uploaded file URLs, not file content; supported types: image/jpeg, ...)"
+ *
+ * Measured on the current catalog: "Accepted types:" 56 fields, "Accepted file
+ * types:" 5, "supported formats:" 4, "supported types:" 1. Reading only the
+ * first spelling left 11 fields undeclared — among them the audio inputs of
+ * omnihuman-1-5, both kling avatars and volcengine's lip-sync, i.e. exactly the
+ * models a caller would be asking about.
+ */
+const DECLARED_TYPES = /(?:accepted|supported)\s+(?:file\s+)?(?:types|formats)\s*:\s*([^)]*)/i;
+
+/**
+ * What kind of file a field takes, read off that sentence.
  *
  * This is the closest thing to a machine-readable answer the docs give, and it
  * beats the field name: wan/2-6-video-to-video documents `video_urls` as "The
  * URL of the image used to generate video" — the prose says image, the accepted
  * types say video/mp4, and the types are right.
  *
+ * A declaration listing bare extensions ("Supported formats: MOV, MP4, HDR" —
+ * volcengine's video_url) names no MIME type and therefore decides nothing: it
+ * returns null and the caller falls back to the next signal, rather than being
+ * told "no kind" as if the field carried no file.
+ *
  * @returns {'image'|'video'|'audio'|null} null when the field declares no types
  */
 function mediaKind(def) {
-  const m = String(def.description ?? '').match(/accepted types:\s*([^)]*)/i);
+  const m = String(def.description ?? '').match(DECLARED_TYPES);
   if (!m) return null;
   const types = m[1].toLowerCase();
   if (/image\//.test(types)) return 'image';
@@ -281,6 +299,67 @@ function mediaKind(def) {
 function isUrlField(def) {
   if (def.type !== 'string' && def.type !== 'array') return false;
   return !Array.isArray(def.enum);
+}
+
+/** A name that ends in the URL it carries: image_url, video_urls, driving_audio_url. */
+const URL_NAME = /(^|_)urls?$/i;
+
+/**
+ * The kind stated by the NAME, for the fields kie.ai leaves undeclared. Only
+ * consulted after mediaKind has had its say, and only for names that end in
+ * _url/_urls — the shape that means "a file goes here".
+ *
+ * The suffix rule is doing real work, not decoration. `audio_setting`
+ * (wan/2-7-videoedit, happyhorse/video-edit) is a strategy string, and `voice`
+ * (both elevenlabs TTS models) is a preset name like "Rachel". Both mention
+ * sound and neither takes a file; a rule matching on the word alone would offer
+ * to upload an mp3 into them.
+ */
+const KIND_BY_NAME = [
+  [/(^|_)videos?(_|$)/i, 'video'],
+  [/(^|_)audios?(_|$)/i, 'audio'],
+];
+
+/**
+ * What kind of file a field takes, in order of how much the signal can be
+ * trusted — the same ladder looksLikeRef climbs for images, and for the same
+ * reason: the declaration when there is one, the name when there is not.
+ *
+ *   1. declared types (mediaKind) — 61 of the catalog's file fields;
+ *   2. the name, on a _url/_urls field — the other 8 media inputs, among them
+ *      volcengine's `video_url` ("Supported formats: MOV, MP4" — extensions,
+ *      no MIME) and wan/2-7-image-to-video's `driving_audio_url` (described in
+ *      full as "Driving audio URL.").
+ *
+ * Rung 2 exists because rung 1 alone answers "does this model take a video?"
+ * for 5 of the 9 models that do. The four it misses are lip-sync and video-edit
+ * models — the entire reason the question is being asked.
+ *
+ * There is deliberately no third rung on the prose: `first_clip_url`
+ * (wan/2-7-image-to-video) says "First clip video URL" and is a continuation
+ * frame source, not the model's video input. A guess there costs the same as it
+ * did for references — a paid generation that ignored the file.
+ *
+ * @returns {'image'|'video'|'audio'|null}
+ */
+function inputFileKind(name, def) {
+  const declared = mediaKind(def);
+  if (declared) return declared;
+  if (!URL_NAME.test(name)) return null;
+  for (const [re, kind] of KIND_BY_NAME) if (re.test(name)) return kind;
+  return null;
+}
+
+/**
+ * How many files fit in one field. An array with a declared ceiling gives the
+ * number, an array without one gives null ("takes several, limit not stated"),
+ * and a single URL field gives exactly 1 — the same three-way answer maxRefs
+ * gives, because it is the same question asked of a different field.
+ */
+function itemCeiling(def) {
+  const max = Number(def.maxItems);
+  if (Number.isFinite(max) && max > 0) return max;
+  return def.type === 'array' ? null : 1;
 }
 
 /**
@@ -309,21 +388,42 @@ function looksLikeRef(name, def) {
 }
 
 /**
- * Every file the model takes on its input, with the kind of each. Used to
- * explain a refusal: a model that wants a video should say so, not just "no
- * references here".
+ * Every file the model takes on its input, with the kind and the ceiling of
+ * each. Used to explain a refusal ("it does take video_url (video)") and, since
+ * 0.4.0, to fill limits.inputFiles in the catalog.
  *
- * @returns {{name: string, kind: 'image'|'video'|'audio'|null}[]}
+ * @returns {{name: string, kind: 'image'|'video'|'audio'|null, maxItems: number|null}[]}
  */
 export function detectInputFileFields(props) {
   const out = [];
   for (const [raw, def] of Object.entries(props ?? {})) {
     if (!def || typeof def !== 'object' || !isUrlField(def)) continue;
     const name = raw.trim();
-    const kind = mediaKind(def);
-    if (kind || /(^|_)urls?$/.test(name.toLowerCase())) out.push({ name, kind });
+    const kind = inputFileKind(name, def);
+    if (kind || URL_NAME.test(name)) out.push({ name, kind, maxItems: itemCeiling(def) });
   }
   return out;
+}
+
+/**
+ * The model's media inputs OTHER than reference images: video, audio, and
+ * whatever kind kie.ai publishes next — a new one lands here without a new
+ * field in the contract.
+ *
+ * Images are absent on purpose. Where they go is decided in exactly one place
+ * (refField), and a second list repeating that answer is precisely how the two
+ * came to disagree in 0.2.0. A caller asking "can I attach a picture" reads
+ * refField; "can I attach a clip" reads this.
+ *
+ * A field whose kind could not be established is not listed either: an
+ * unclassified URL field is a question, and answering it by guess costs a paid
+ * generation that ignored the file.
+ *
+ * @returns {{name: string, kind: 'video'|'audio', maxItems: number|null}[]} empty
+ *   when the model takes no media beyond images
+ */
+export function mediaInputs(props) {
+  return detectInputFileFields(props).filter((f) => f.kind && f.kind !== 'image');
 }
 
 /**
@@ -386,11 +486,7 @@ export function detectRefField(props) {
 export function refLimits(props) {
   const found = findRefField(props);
   if (!found) return { refField: null, maxRefs: null };
-  const max = Number(found.def.maxItems);
-  return {
-    refField: found.name,
-    maxRefs: Number.isFinite(max) && max > 0 ? max : found.def.type === 'array' ? null : 1,
-  };
+  return { refField: found.name, maxRefs: itemCeiling(found.def) };
 }
 
 /**
@@ -405,18 +501,62 @@ export function modelRefField(model) {
 }
 
 /**
- * The schema definition of that field, matched the same forgiving way (see
- * findRefField on trailing spaces). `generate` needs it to tell an array field
- * from a single-URL one.
+ * A field's definition in the stored schema, matched the same forgiving way
+ * findRefField matches (see the note there on trailing spaces). `generate` needs
+ * it to tell an array field from a single-URL one.
  */
-export function refFieldDef(model) {
-  const field = modelRefField(model);
+function fieldDef(model, field) {
   if (!field) return null;
-  const want = field.toLowerCase();
+  const want = String(field).trim().toLowerCase();
   for (const [raw, def] of Object.entries(model?.inputSchema ?? {})) {
     if (raw.trim().toLowerCase() === want && def && typeof def === 'object') return def;
   }
   return null;
+}
+
+export function refFieldDef(model) {
+  return fieldDef(model, modelRefField(model));
+}
+
+/**
+ * The model's media inputs the same way modelRefField answers for images: the
+ * catalog first, because that is what `sync` recorded, then the stored schema,
+ * so a catalog written before 0.4.0 answers without a re-sync.
+ *
+ * @returns {{name: string, kind: 'video'|'audio', maxItems: number|null}[]}
+ */
+export function modelInputFiles(model) {
+  return model?.limits?.inputFiles ?? mediaInputs(model?.inputSchema);
+}
+
+/**
+ * Where a video (or an audio track) goes on this model, null when it takes
+ * none. The one place that decides it, for the same reason findRefField is the
+ * one place that decides where references go.
+ *
+ * @param {'video'|'audio'} kind
+ */
+export function modelMediaField(model, kind) {
+  return modelInputFiles(model).find((f) => f.kind === kind) ?? null;
+}
+
+export function mediaFieldDef(model, kind) {
+  return fieldDef(model, modelMediaField(model, kind)?.name);
+}
+
+/**
+ * Media of that kind already sitting in `--input`, counted in the model's OWN
+ * field. Same role as countInputRefs: `--video` is appended to what is there,
+ * not a replacement for it, and the ceiling applies to the sum.
+ *
+ * @returns {number}
+ */
+export function countInputMedia(model, input, kind) {
+  const field = modelMediaField(model, kind)?.name;
+  if (!field || !input) return 0;
+  const value = input[field] ?? input[`${field} `];
+  if (Array.isArray(value)) return value.length;
+  return value ? 1 : 0;
 }
 
 /**
@@ -442,8 +582,10 @@ export function countInputRefs(model, input) {
  * a cached wrong answer, which is the expensive kind.
  *
  * 2 — reference field detected by name AND shape, reported as limits.refField.
+ * 3 — video and audio inputs reported as limits.inputFiles, and the declared
+ *     "Accepted types:" sentence read in all four spellings kie.ai uses.
  */
-export const SPEC_PARSER = 2;
+export const SPEC_PARSER = 3;
 
 /** Extracts everything the catalog needs from a page's OpenAPI block. */
 export function parseModelPage(markdown, page) {
@@ -496,6 +638,11 @@ export function parseModelPage(markdown, page) {
       // cannot answer that — see refLimits().
       refField,
       maxRefs,
+      // The same answer for the files that are not reference images: video and
+      // audio inputs, each with its field and ceiling. `modes` cannot stand in
+      // for this — wan/2-6-video-to-video takes a video and is listed
+      // text-to-video, wan/2-7-videoedit takes one and is listed image-to-image.
+      inputFiles: mediaInputs(props),
       maxPromptChars: props.prompt?.maxLength ?? null,
       aspectRatios: props.aspect_ratio?.enum ?? props.image_size?.enum ?? null,
       maxDurationSec: durField?.maximum ?? (durEnum?.length ? Math.max(...durEnum) : null),
@@ -822,11 +969,15 @@ const extractAudioPresence = (t) => (/with audio/i.test(t) ? true : /without aud
  * @param {object} model normalised catalog model (price, priceVariants, inputSchema)
  * @param {object} [input] request parameters (--input, merged with --prompt)
  * @param {string[]} [refs] references (--ref), used to detect video/reference input
+ * @param {{video?: string[], audio?: string[]}} [media] files passed as --video
+ *   and --audio. They are not in `input` yet at estimate time — they land in the
+ *   model's own field only after preflight — and a price axis that ignored them
+ *   would quote "no video on input" for a call that carries one.
  * @returns {null|{credits:number, usd:?number, unit:?string, exact:true, narrowedBy:string[]}|
  *                {credits:number, creditsMax:number, exact:false, narrowedBy:string[], remaining:number, total:number}}
  *   null — the model has no price variants at all (so the price is single anyway, see classifyPrice)
  */
-export function resolvePrice(model, input = {}, refs = []) {
+export function resolvePrice(model, input = {}, refs = [], media = {}) {
   const outputs = (model.priceVariants || []).filter((v) => v.kind === 'output' && Number.isFinite(v.credits));
   if (!outputs.length) return null;
   if (outputs.length === 1) {
@@ -842,11 +993,16 @@ export function resolvePrice(model, input = {}, refs = []) {
 
   if (outputs.some((v) => extractVideoPresence(v.variant) != null)) {
     // "Something on the input" — references passed as --ref, images already in
-    // the model's own field, or a video. The field name comes from the schema
-    // (see modelRefField): naming a couple of them here by hand is what made
-    // this module disagree with itself about what a reference field is.
+    // the model's own field, or a video (as --video, or already in the field
+    // this model names for one). The field names come from the schema (see
+    // modelRefField / modelMediaField): naming a couple of them here by hand is
+    // what made this module disagree with itself about what a reference field is.
     const hasVideoInput =
-      refs.length > 0 || countInputRefs(model, input) > 0 || !!(input?.first_frame_url || input?.video_url);
+      refs.length > 0 ||
+      countInputRefs(model, input) > 0 ||
+      (media.video?.length ?? 0) > 0 ||
+      countInputMedia(model, input, 'video') > 0 ||
+      !!input?.first_frame_url;
     const filtered = candidates.filter((v) => extractVideoPresence(v.variant) == null || extractVideoPresence(v.variant) === hasVideoInput);
     if (filtered.length) {
       candidates = filtered;
@@ -855,7 +1011,10 @@ export function resolvePrice(model, input = {}, refs = []) {
   }
 
   if (outputs.some((v) => extractAudioPresence(v.variant) != null)) {
-    const hasAudio = !!(input?.audio_url || input?.with_audio === true);
+    const hasAudio =
+      (media.audio?.length ?? 0) > 0 ||
+      countInputMedia(model, input, 'audio') > 0 ||
+      input?.with_audio === true;
     const filtered = candidates.filter((v) => extractAudioPresence(v.variant) == null || extractAudioPresence(v.variant) === hasAudio);
     if (filtered.length) {
       candidates = filtered;
@@ -1022,6 +1181,12 @@ export async function buildCatalog({ timeoutMs = 30_000, onProgress, previousMod
       withPrice,
       withoutPrice: models.length - withPrice,
       withRefField: models.filter((m) => m.limits?.refField).length,
+      // What the web wrapper splits "Create video" from "Edit video" by. Counted
+      // here so a parser change that quietly loses them is visible in one line
+      // of sync output rather than in a screen that silently stops offering the
+      // attach button.
+      withVideoInput: models.filter((m) => (m.limits?.inputFiles ?? []).some((f) => f.kind === 'video')).length,
+      withAudioInput: models.filter((m) => (m.limits?.inputFiles ?? []).some((f) => f.kind === 'audio')).length,
       imageInputMissing: imageInputMissing.length,
       unmatchedPrices: unmatched.length,
       unmatchedNamed: unmatchedNamed.length,

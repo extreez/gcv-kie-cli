@@ -1,6 +1,7 @@
 /**
- * The reference field, checked against the WHOLE published catalog — all 135
- * kie.ai models as of 2026-08-13, not a handful of examples.
+ * The input files — reference images, video and audio — checked against the
+ * WHOLE published catalog: all 135 kie.ai models as of 2026-08-13, not a handful
+ * of examples.
  *
  * fixtures/catalog-schemas.json is a snapshot of every model's input schema,
  * reduced to what the detection actually reads: field name, type, item limit,
@@ -18,7 +19,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { refLimits, detectInputFileFields } from '../src/registry.mjs';
+import { refLimits, detectInputFileFields, mediaInputs } from '../src/registry.mjs';
 
 const CATALOG = JSON.parse(readFileSync(new URL('./fixtures/catalog-schemas.json', import.meta.url), 'utf8'));
 
@@ -105,6 +106,108 @@ test('no reference field is ever a video or audio input', () => {
     if (kind === 'video' || kind === 'audio') wrong.push(`${entry.id}: ${refField} takes ${kind}`);
   }
   assert.deepEqual(wrong, []);
+});
+
+// ── Video and audio on the input ─────────────────────────────────────────────
+
+/**
+ * The models kie.ai currently takes a video from, and the field each names.
+ * Written out rather than counted: a count that drifts can be "fixed" by
+ * changing the number, and the list is what the web wrapper's "Edit video" tab
+ * is actually made of.
+ */
+const VIDEO_INPUTS = {
+  'kling-3.0/motion-control': 'video_urls',
+  'wan/2-2-animate-move': 'video_url',
+  'wan/2-2-animate-replace': 'video_url',
+  'wan/2-6-video-to-video': 'video_urls',
+  'wan/2-6-flash-video-to-video': 'video_urls',
+  'wan/2-7-videoedit': 'video_url',
+  'topaz/video-upscale': 'video_url',
+  'happyhorse/video-edit': 'video_url',
+  'volcengine/video-to-video-lip-sync': 'video_url',
+};
+
+const AUDIO_INPUTS = {
+  'kling/ai-avatar-standard': 'audio_url',
+  'kling/ai-avatar-pro': 'audio_url',
+  'wan/2-2-a14b-speech-to-video-turbo': 'audio_url',
+  'wan/2-7-text-to-video': 'audio_url',
+  'wan/2-7-image-to-video': 'driving_audio_url',
+  'infinitalk/from-audio': 'audio_url',
+  'elevenlabs/audio-isolation': 'audio_url',
+  'omnihuman-1-5': 'audio_url',
+  'volcengine/video-to-video-lip-sync': 'audio_url',
+};
+
+const fieldsOfKind = (entry, kind) =>
+  mediaInputs(schemaOf(entry))
+    .filter((f) => f.kind === kind)
+    .map((f) => f.name);
+
+test('exactly these models take a video, in exactly these fields', () => {
+  const got = {};
+  for (const entry of CATALOG) {
+    const fields = fieldsOfKind(entry, 'video');
+    if (fields.length) got[entry.id] = fields.join(',');
+  }
+  assert.deepEqual(got, VIDEO_INPUTS);
+});
+
+test('exactly these models take an audio track, in exactly these fields', () => {
+  const got = {};
+  for (const entry of CATALOG) {
+    const fields = fieldsOfKind(entry, 'audio');
+    if (fields.length) got[entry.id] = fields.join(',');
+  }
+  assert.deepEqual(got, AUDIO_INPUTS);
+});
+
+test('modes cannot answer the question inputFiles answers', () => {
+  // The reason this field exists at all. Not one of the nine models that take a
+  // video is filed under a mode that says so: five are text-to-video, two
+  // image-to-video, two image-to-image. A wrapper splitting "create" from "edit"
+  // by mode gets all nine wrong.
+  const misfiled = Object.keys(VIDEO_INPUTS).filter((id) => {
+    const modes = CATALOG.find((e) => e.id === id)?.modes ?? [];
+    return !modes.some((m) => m.startsWith('video-to-'));
+  });
+  assert.equal(misfiled.length, 9, `modes now describe video input for: ${misfiled.join(', ')}`);
+});
+
+test('a model may take video and audio at once', () => {
+  // Not alternatives: the lip-sync model needs both, and a shape that allowed
+  // only one kind per model would have to drop one of them.
+  const lipSync = CATALOG.find((e) => e.id === 'volcengine/video-to-video-lip-sync');
+  assert.deepEqual(fieldsOfKind(lipSync, 'video'), ['video_url']);
+  assert.deepEqual(fieldsOfKind(lipSync, 'audio'), ['audio_url']);
+});
+
+test('no reference image is repeated among the media inputs', () => {
+  // refField is the single place that decides where images go. If an image field
+  // also turned up in inputFiles, the two answers could start to differ — which
+  // is the whole bug class 0.3.0 closed.
+  const wrong = [];
+  for (const entry of CATALOG) {
+    const props = schemaOf(entry);
+    const { refField } = refLimits(props);
+    for (const f of mediaInputs(props)) {
+      if (f.name === refField) wrong.push(`${entry.id}: ${f.name} is both the refField and a ${f.kind} input`);
+      if (f.kind === 'image') wrong.push(`${entry.id}: ${f.name} is an image and does not belong here`);
+    }
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test('every media input carries an honest ceiling', () => {
+  for (const entry of CATALOG) {
+    for (const f of mediaInputs(schemaOf(entry))) {
+      assert.ok(
+        f.maxItems === null || (Number.isInteger(f.maxItems) && f.maxItems > 0),
+        `${entry.id}: ${f.name} maxItems ${f.maxItems}`,
+      );
+    }
+  }
 });
 
 test('every declared maxRefs is a positive number or an honest null', () => {

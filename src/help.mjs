@@ -176,14 +176,14 @@ export const COMMANDS = {
   estimate: {
     group: 'Generation',
     summary: 'What this will cost. Spends no money',
-    usage: 'gcv-kie estimate --model MODEL [--count N] [--input JSON] [--ref FILE]...',
+    usage: 'gcv-kie estimate --model MODEL [--count N] [--input JSON] [--ref FILE]... [--video FILE] [--audio FILE]',
     details:
       'When the price depends on parameters (resolution, video/audio on the input),\n' +
-      'the CLI tries to resolve it to an exact number from --input/--ref — exactly as\n' +
-      'they will be passed to generate. On success you get an [exact] marker and\n' +
-      'priceBasis: "exact". When it fails because a value is missing, the hint names\n' +
-      'the specific parameter (missingFields). When it cannot be resolved at all you\n' +
-      'get an honest range, and safety limits use the upper bound.',
+      'the CLI tries to resolve it to an exact number from --input/--ref/--video/--audio\n' +
+      '— exactly as they will be passed to generate. On success you get an [exact]\n' +
+      'marker and priceBasis: "exact". When it fails because a value is missing,\n' +
+      'the hint names the specific parameter (missingFields). When it cannot be\n' +
+      'resolved at all you get an honest range, and safety limits use the upper bound.',
     examples: [
       ['gcv-kie estimate --model google/nano-banana --count 5', ''],
       ['gcv-kie estimate --model qwen3/pro-text-to-image --input \'{"resolution":"2K"}\'', 'exact price instead of a range'],
@@ -195,8 +195,8 @@ export const COMMANDS = {
     group: 'Generation',
     summary: 'SPENDS MONEY. Create a generation and collect the result',
     usage:
-      'gcv-kie generate --model MODEL --prompt TEXT [--ref FILE]... [--count N]\n' +
-      '                 [--out DIR] [--no-download] [--wait] [--max-cost CREDITS] [--input JSON]',
+      'gcv-kie generate --model MODEL --prompt TEXT [--ref FILE]... [--video FILE]... [--audio FILE]...\n' +
+      '                 [--count N] [--out DIR] [--no-download] [--wait] [--max-cost CREDITS] [--input JSON]',
     details:
       'Money is charged when the task is created, not when the result arrives:\n' +
       'a failed generation is money already spent.\n\n' +
@@ -212,17 +212,29 @@ export const COMMANDS = {
       '  ~/.gcv/output             the default when nothing is set, created automatically\n' +
       '  --no-download             skip the download for this call\n' +
       '  gcv-kie config set download.enabled false   never download until you turn it back on\n\n' +
-      'Local paths in --ref are uploaded automatically; the link lives 3 days.\n\n' +
-      'References go into the input field the model itself documents — image_urls\n' +
-      'for one model, image_input, reference_image_urls or first_frame_url for the\n' +
-      'next (limits.refField in the catalog says which). A model with no such field\n' +
-      'is refused with code 11 before any money is spent, instead of being sent a\n' +
-      'reference it would silently ignore. --dry-run prints the field it would use.',
+      'Local paths in --ref, --video and --audio are uploaded automatically; the\n' +
+      'link lives 3 days.\n\n' +
+      'Every file goes into the input field the model itself documents:\n' +
+      '  --ref     a reference image → limits.refField (image_urls for one model,\n' +
+      '            image_input, reference_image_urls or first_frame_url for the next)\n' +
+      '  --video   a source clip → the video entry of limits.inputFiles\n' +
+      '            (video_url, video_urls — 9 models take one)\n' +
+      '  --audio   a track to lip-sync or drive an avatar → the audio entry\n' +
+      '            (audio_url, driving_audio_url — 9 models take one)\n\n' +
+      'A model with no field of that kind is refused with code 11 before any money\n' +
+      'is spent, instead of being sent a file it would silently ignore — kie.ai\n' +
+      'accepts an unknown field, charges for the task and generates without it.\n' +
+      '--dry-run prints every field the files would go into.\n\n' +
+      'The flags are separate on purpose: the kind is stated, not guessed from the\n' +
+      'extension, so the refusal can say WHICH kind the model does not take.',
     examples: [
       ['gcv-kie generate --model google/nano-banana --prompt "ginger cat in a spacesuit" --wait --max-cost 20', 'downloads into the default folder'],
       ['gcv-kie generate --model google/nano-banana --prompt "..." --out ./out --wait --max-cost 20', 'download into a specific folder'],
       ['gcv-kie generate --model google/nano-banana --prompt "..." --no-download --wait --max-cost 20', 'link only, no download'],
       ['gcv-kie generate --model google/nano-banana-edit --prompt "same cat, side view" --ref ./cat.png --wait', 'with a reference'],
+      ['gcv-kie generate --model topaz/video-upscale --video ./clip.mp4 --wait', 'a clip on the input, uploaded automatically'],
+      ['gcv-kie generate --model volcengine/video-to-video-lip-sync --video ./clip.mp4 --audio ./voice.mp3 --wait', 'video and audio at once'],
+      ['gcv-kie generate --model kling/ai-avatar-pro --ref ./face.png --audio ./voice.mp3 --wait', 'an avatar: image plus a track'],
       ['gcv-kie generate --model bytedance/seedance-2-5 --prompt "drone over a forest" --input \'{"duration":5,"resolution":"720p"}\' --wait', 'video with parameters'],
       ['gcv-kie generate --model google/veo3-1 --prompt "..." --count 4 --dry-run', 'check the plan for free'],
     ],

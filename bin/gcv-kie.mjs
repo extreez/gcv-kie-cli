@@ -15,11 +15,11 @@ import { EXIT, GcvError, usage, notSupported } from '../src/errors.mjs';
 import { initOutput, ok, fail, table, color, event } from '../src/output.mjs';
 import { COMMANDS, ALIASES, renderOverview, renderCommand } from '../src/help.mjs';
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 
 // ── argument parsing ─────────────────────────────────────────────────────────
 
-const REPEATABLE = new Set(['ref', 'file']);
+const REPEATABLE = new Set(['ref', 'file', 'video', 'audio']);
 const BOOLEAN = new Set([
   'json', 'quiet', 'verbose', 'no-color', 'yes', 'dry-run', 'wait',
   'force', 'replace', 'help', 'version', 'refresh',
@@ -285,12 +285,17 @@ const commands = {
   },
 
   async estimate(flags) {
-    if (!flags.model) throw usage('gcv-kie estimate --model <id> [--count N] [--input JSON] [--ref FILE]...');
+    if (!flags.model) throw usage('gcv-kie estimate --model <id> [--count N] [--input JSON] [--ref FILE]... [--video FILE] [--audio FILE]');
     const r = gen.estimate({
       model: flags.model,
       count: num(flags.count, 'count') ?? 1,
       input: parseInput(flags.input),
       refs: flags.ref || [],
+      // Some price lists charge differently "with video" / "with audio" on the
+      // input, and those files are not in --input — they go into the model's
+      // own field later. Without them the estimate quotes the wrong variant.
+      videos: flags.video || [],
+      audios: flags.audio || [],
     });
     return ok(r, {}, (d) => {
       if (!d.known) return color.yellow(d.hint);
@@ -306,7 +311,12 @@ const commands = {
   },
 
   async generate(flags) {
-    if (!flags.model) throw usage('gcv-kie generate --model <id> --prompt <text> [--wait] [--out DIR] [--no-download]');
+    if (!flags.model) {
+      throw usage(
+        'gcv-kie generate --model <id> --prompt <text> [--ref FILE]... [--video FILE] [--audio FILE] ' +
+          '[--wait] [--out DIR] [--no-download]',
+      );
+    }
     // Before the key: a model switched off here is not going to be called
     // whatever the key says, and "set up an API key first" would be a
     // misleading answer to "why did nothing happen".
@@ -349,6 +359,12 @@ const commands = {
       prompt: flags.prompt,
       input: parseInput(flags.input),
       refs: flags.ref || [],
+      // Video and audio have their own flags rather than being sorted out of
+      // --ref by file extension: the model is refused before the money moves
+      // when it has no field for that kind, and a refusal must say which kind
+      // it is refusing.
+      videos: flags.video || [],
+      audios: flags.audio || [],
       count: num(flags.count, 'count') ?? 1,
       out,
       wait: !!flags.wait,
@@ -368,9 +384,10 @@ const commands = {
         return (
           color.yellow('dry-run: ') +
           JSON.stringify(d.estimate, null, 2) +
-          // The one thing a dry run must not keep to itself: which field the
-          // references land in. Wrong field = paid generation without them.
-          (d.refField ? color.dim(`\nreferences → input.${d.refField}`) : '')
+          // The one thing a dry run must not keep to itself: which field each
+          // file lands in. Wrong field = paid generation without it.
+          (d.refField ? color.dim(`\nreferences → input.${d.refField}`) : '') +
+          (d.mediaFields ?? []).map((m) => color.dim(`\n${m.kind} → input.${m.field}`)).join('')
         );
       }
       const warn = d.warnings?.length ? d.warnings.map((w) => color.yellow(`! ${w}`)).join('\n') + '\n\n' : '';
@@ -599,6 +616,8 @@ const commands = {
         `  ${String(s.specsFetched).padStart(4)} schemas fetched anew, ${s.specsReused} reused from cache ${color.dim('(TTL 30d)')}\n` +
         `  ${String(s.withoutPrice).padStart(4)} ${color.yellow('without a price')} — no estimate can be built for those\n` +
         `  ${String(s.withRefField ?? 0).padStart(4)} accept reference images ${color.dim('(--ref goes into the field each model names)')}\n` +
+        `  ${String(s.withVideoInput ?? 0).padStart(4)} accept a video on the input ${color.dim('(--video; limits.inputFiles names the field)')}\n` +
+        `  ${String(s.withAudioInput ?? 0).padStart(4)} accept an audio track ${color.dim('(--audio; lip-sync and avatar models)')}\n` +
         `  ${String(s.pricedBySlug).padStart(4)} price rows carried an exact slug ${color.dim('(matched without guessing)')}\n` +
         `  ${String(s.unmatchedPrices).padStart(4)} price rows not matched to any model\n` +
         (s.unmatchedNamed

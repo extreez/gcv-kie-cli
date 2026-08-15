@@ -132,7 +132,7 @@ gcv-kie catalog disable kling/v2-1-master-text-to-video
 
 | Команда | Назначение |
 |---|---|
-| `gcv-kie estimate --model M [--count N] [--input JSON] [--ref F]...` | Смета. Денег не тратит |
+| `gcv-kie estimate --model M [--count N] [--input JSON] [--ref F]... [--video F] [--audio F]` | Смета. Денег не тратит |
 | `gcv-kie generate --model M --prompt T [...]` | **Единственная платная команда** |
 | `gcv-kie status TASK_ID` | Состояние задачи |
 | `gcv-kie wait TASK_ID [--poll S] [--wait-timeout S]` | Дождаться завершения |
@@ -177,7 +177,9 @@ gcv-kie catalog disable kling/v2-1-master-text-to-video
 | `--model ID` | Обязателен |
 | `--prompt TEXT` | Текст запроса |
 | `--input JSON\|@file` | Параметры модели, мержатся поверх `--prompt` |
-| `--ref URL\|PATH` | Референс, повторяемый. Локальные пути заливаются автоматически. Ссылка кладётся в поле, которое объявляет сама модель (`limits.refField`) — см. ниже |
+| `--ref URL\|PATH` | Референсная картинка, повторяемый. Локальные пути заливаются автоматически. Ссылка кладётся в поле, которое объявляет сама модель (`limits.refField`) — см. ниже |
+| `--video URL\|PATH` | Видео на входе. То же поведение, поле берётся из `limits.inputFiles` |
+| `--audio URL\|PATH` | Аудио на входе: липсинк, аватары |
 | `--count N` | Количество генераций |
 | `--out DIR` | Куда скачивать |
 | `--no-download` | Не скачивать на этот вызов |
@@ -218,6 +220,34 @@ gcv-kie generate --model nano-banana-pro --prompt "..." --ref ./cat.png --dry-ru
 
 Отказ происходит **до** создания задачи. Молча отправить референс в чужое поле
 нельзя: kie.ai такую задачу примет, деньги спишет и картинку проигнорирует.
+
+### Видео и аудио на входе
+
+То же самое для файлов, которые не картинки. Из 135 моделей 9 принимают видео
+(`video_url`, `video_urls`) и 9 — аудио (`audio_url`, `driving_audio_url`).
+`volcengine/video-to-video-lip-sync` принимает и то, и другое разом.
+
+```bash
+gcv-kie catalog show topaz/video-upscale --json
+# limits.inputFiles: [{ "name": "video_url", "kind": "video", "maxItems": 1 }]
+
+gcv-kie generate --model topaz/video-upscale --video ./clip.mp4 --dry-run
+# video → input.video_url
+```
+
+`modes` на вопрос «принимает ли модель видео» не отвечает, и это не придирка:
+из девяти моделей с видео-входом пять числятся `text-to-video`, две
+`image-to-video` и две — `image-to-image`. Признак «редактирование видео» —
+непустой видео-вход в `limits.inputFiles`, а не режим.
+
+| `limits.inputFiles` | Значит |
+|---|---|
+| `[{"name":"video_url","kind":"video","maxItems":1}]` | принимает одно видео, `--video` уйдёт в `video_url` |
+| `[{"name":"video_urls","kind":"video","maxItems":null}]` | принимает несколько, лимит не объявлен |
+| `[]` | не принимает ничего, кроме (возможно) референсов: `--video` и `--audio` отклоняются с кодом 11 |
+
+Картинок в этом списке нет намеренно: где лежат они, отвечает `refField` — один
+ответ в одном месте.
 
 ---
 
